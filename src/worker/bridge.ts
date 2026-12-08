@@ -99,8 +99,9 @@ const STOPPED_BODY = '已停止等待回复。MausBot 里的任务可能还在�
 const SHUTDOWN_NOTICE = '桥正在停止（重启），这条没有送到 MausBot，请稍后重发。'
 /** How long a stop waits for the card update before sending the hint as text instead. */
 const SHUTDOWN_CARD_UPDATE_MS = 3_000
-const CARD_FAILED_NOTICE = '回复卡片没能发出，这条已交给 MausBot 处理，结果待核对：处理完会在这个话题里回复；没收到的话请到 MausBot 查看。'
+const CARD_FAILED_NOTICE = '回复卡片没能发出，这条正在处理，结果待核对：处理完会在这个话题里回复；没收到的话请到 MausBot 查看。'
 const REPLY_FAILED_NOTICE = '飞书暂时发不出回复，这条没有发给 MausBot，请稍后重发。'
+const NO_THREAD_NOTICE = '飞书没有返回话题号，这条没有发给 MausBot，请稍后重发。'
 const SHUTDOWN_UNANSWERED_BODY =
   '桥正在停止（重启），没等到 MausBot 的回复。这条可能已经送到 MausBot，请先到 MausBot 查看；没有的话请稍后重发。'
 
@@ -374,20 +375,25 @@ export class BridgeService {
           })
           return
         }
-        if (!ref) {
+        if (!ref?.threadId) {
           // A conversation opened now could never be found again from this topic.
-          logs.error('bridge', `Message ${ctx.sourceId} was not sent to ${agent.name}: Feishu took neither the card nor the text reply.`)
+          logs.error(
+            'bridge',
+            ref
+              ? `Message ${ctx.sourceId} was not sent to ${agent.name}: Feishu returned no thread id for the text reply.`
+              : `Message ${ctx.sourceId} was not sent to ${agent.name}: Feishu took neither the card nor the text reply.`
+          )
           await sendMarkdownBubbleReply(client, {
             chatId: ctx.chatId,
             replyToMessageId: ctx.replyToMessageId,
             replyInThread: true,
-            markdown: REPLY_FAILED_NOTICE
+            markdown: ref ? NO_THREAD_NOTICE : REPLY_FAILED_NOTICE
           }).catch((err) => {
             logs.error('bridge', `Could not send the not-sent notice for ${ctx.taskKey}: ${logs.sanitize(String(err))}`)
           })
           return
         }
-        if (ref.threadId) topic.thread = ref.threadId
+        topic.thread = ref.threadId
       }
 
       let status: 'done' | 'error' | 'cancelled'

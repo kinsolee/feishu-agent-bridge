@@ -39,6 +39,8 @@ interface FixtureOptions {
   failCardUpdates?: boolean
   /** Plain (text and post) replies fail with HTTP 502; read on every call, so a test can switch it off. */
   failPlainReplies?: boolean
+  /** Text replies go through but Feishu returns no thread_id for them. */
+  textReplyNoThread?: boolean
   threadMapOptions?: ThreadMapOptions
 }
 
@@ -71,7 +73,8 @@ async function fixture(
       const target = /messages\/([^/]+)\/reply/.exec(call.url)?.[1] ?? ''
       const inThread = (call.data as { reply_in_thread?: boolean } | undefined)?.reply_in_thread
       const thread = inThread ? (threadOf.get(target) ?? `omt_${target}`) : undefined
-      const answer = { code: 0, data: { message_id: `om_reply_${++replyNo}`, ...(thread ? { thread_id: thread } : {}) } }
+      const withThread = thread && !(isText(call) && options.textReplyNoThread)
+      const answer = { code: 0, data: { message_id: `om_reply_${++replyNo}`, ...(withThread ? { thread_id: thread } : {}) } }
       if (options.holdQueuedNotice && JSON.stringify(call.data).includes('已排队')) return queuedNoticeHeld.then(() => answer)
       if (isCard(call) && options.replyCard === 'hold') return new Promise(() => {})
       if (isCard(call) && options.replyCard === 'fail') throw new Error('Request failed with status code 502')
@@ -534,7 +537,8 @@ describe('standalone service: Feishu → MausBot', () => {
     await until(async () => Boolean((await stateFile(h.dir))?.pending?.omt_om_1), 'recovery record written under the text reply\'s topic')
     const notice = h.replies().find((c) => c.url.includes('/om_1/reply') && isText(c))
     assert.ok(notice, 'a text reply went to the original message')
-    assert.match(JSON.stringify(notice!.data), /结果待核对/)
+    assert.match(JSON.stringify(notice!.data), /这条正在处理，结果待核对/)
+    assert.doesNotMatch(JSON.stringify(notice!.data), /已交给 MausBot/)
     assert.equal((notice!.data as { reply_in_thread?: boolean }).reply_in_thread, true, 'in a thread, so Feishu returns its id')
     const textFirst = h.calls.indexOf(notice!)
     assert.ok(textFirst > h.calls.findIndex((c) => c.url.includes('/om_1/reply') && isCard(c)), 'after the failed card')
@@ -601,6 +605,39 @@ describe('standalone service: Feishu → MausBot', () => {
     await until(() => h.patches().some((p) => p.includes('重发后的回复')), 'resend answered')
     assert.deepEqual(await sendTasks(h.fake), ['new', 'new'])
     assert.deepEqual(Object.keys(await storedLinks(h.dir)).sort(), ['omt_om_0', 'omt_om_2'])
+    await h.stop()
+  })
+
+  it('when the text reply after a failed first card comes back without a thread id, nothing goes to MausBot and the topic file is unchanged', async () => {
+    const options: FixtureOptions = {}
+    const h = await harness(
+      {
+        send: [{ exit: 0, stdout: sentDoc('th-0', T0) }],
+        wait: [{ exit: 0, stdout: waitDoc('th-0', [botText('m0', T0 + 5, '早先的话题')]) }]
+      },
+      { bot: BOT_ID },
+      undefined,
+      options
+    )
+    await h.deliver({ messageId: 'om_0', senderOpenId: KINSO, text: '早先', mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('早先的话题')), 'earlier topic answered')
+    const before = await readFile(path.join(h.dir, 'threads.json'), 'utf8')
+    const callsBefore = (await h.fake.calls()).length
+
+    options.replyCard = 'fail'
+    options.textReplyNoThread = true
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(() => h.replies().some((c) => c.url.includes('/om_1/reply') && JSON.stringify(c.data).includes('请稍后重发')), 'resend notice')
+    const toOm1 = h.replies().filter((c) => c.url.includes('/om_1/reply'))
+    assert.equal(toOm1.filter(isCard).length, 1, 'the card was tried once')
+    assert.ok(toOm1.some((c) => isText(c) && JSON.stringify(c.data).includes('结果待核对')), 'the text reply went out')
+    assert.ok(
+      toOm1.some((c) => JSON.stringify(c.data).includes('飞书没有返回话题号，这条没有发给 MausBot，请稍后重发')),
+      'the original message got the resend notice'
+    )
+    assert.match(h.lines.join('\n'), /Feishu returned no thread id for the text reply/)
+    assert.equal((await h.fake.calls()).length, callsBefore, 'MausBot was not called')
+    assert.equal(await readFile(path.join(h.dir, 'threads.json'), 'utf8'), before, 'the topic file is byte-for-byte unchanged')
     await h.stop()
   })
 
