@@ -31,15 +31,18 @@
     <string>__HOME__/.feishu-bridge/config.json</string>
   </dict>
 
+  <!-- Loading this job (launchctl bootstrap, or logging in) starts the bridge immediately. -->
   <key>RunAtLoad</key>
   <true/>
 
-  <!-- Exit 0 (stopped by a signal) stays down; exit 1 (startup failed or connection lost) restarts. -->
+  <!-- Exit 0 (stopped by SIGINT/SIGTERM) stays down; any non-zero exit (startup failed, connection lost) restarts. -->
   <key>KeepAlive</key>
   <dict>
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <!-- Launch throttle: launchd starts the job at most once every 30 seconds. A restart is not
+       delayed by a fixed 30 s; it waits only until 30 s have passed since the previous launch. -->
   <key>ThrottleInterval</key>
   <integer>30</integer>
 

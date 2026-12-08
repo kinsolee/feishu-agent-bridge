@@ -23,4 +23,8 @@ if [ ! -f "$repo_dir/dist/feishu-bridge.mjs" ]; then
   exit 1
 fi
 
+# Credentials come only from the Environment: drop any inherited from the caller,
+# so a missing entry makes the bridge refuse to start instead of using a stale app.
+unset FEISHU_APP_ID FEISHU_APP_SECRET
+
 exec op run --environment "$FEISHU_BRIDGE_OP_ENVIRONMENT" -- node "$repo_dir/dist/feishu-bridge.mjs"

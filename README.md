@@ -5,11 +5,15 @@
 ## 工作方式
 
 1. 允许名单里的人在群里 @机器人（或私聊机器人）发一条消息。
-2. 服务把它发给 MausBot 的一个**新对话**（`openmausbot send <bot> - --task new`），等待处理完（`openmausbot wait`），然后在原消息下的话题里回一张卡片。
-3. 之后在**同一个话题**里回复，会接着同一个 MausBot 对话（`--task <对话 ID>`）。话题和对话的对应关系存在本地文件里，服务重启后照样接得上。
+2. 服务先在原消息下的话题里发一张「处理中」卡片，同时把消息发给 MausBot 的一个**新对话**（`openmausbot send <bot> - --task new`），等它处理完（`openmausbot wait`）后，把回复**更新到这张卡片上**。
+3. 之后在**同一个飞书话题**里回复，会接着同一个 MausBot 对话（`--task <对话 ID>`）。话题以飞书返回的话题号（`thread_id`）为准；话题号和对话的对应关系存在本地文件里，服务重启后照样接得上。
+   - 不在话题里的消息算新的开头：普通群里的引用回复（没有话题）、私聊里话题外的新消息，都会另开一个对话，群里仍需 @机器人。
+   - 同一个话题里上一条还没处理完（包括新对话还在建立）时，新消息会排队，回一句「已排队」，等上一条结束后按顺序接着发给同一个对话，不会丢，也不会另开对话。
+   - 话题和对话的对应没能写进状态文件（比如 `stateFile` 所在目录不能写入）时，卡片会报错并写明对话 ID；在存好之前，这个话题里的新消息不会发给 MausBot，也不会另开对话。修好目录权限后在话题里再发一条即可接上。
 4. MausBot 需要有人批准时，服务回复「请到 MausBot 里批准」，**不会替任何人批准**；批准后回到话题里接着说即可。
-5. 命令行出错（没登录、bot 名不对、找不到 `openmausbot`）时，卡片上会写明是哪一步、退出码和排查方向。
-6. 不在允许名单里的人发的消息一律忽略，不回复。允许名单为空时，谁的消息都不回。
+5. 命令行出错（没登录、bot 名不对、找不到 `openmausbot`）时，卡片上会写明是哪一步、退出码和排查方向。日志只记命令阶段、退出码和错误类别，不记命令输出和消息内容。
+6. 发起人可以点卡片上的「停止」：服务**不再等这条回复**（卡片显示「已停止等待回复」），但 MausBot 里的任务可能还在继续，结果可以到 MausBot 里查看。
+7. 不在允许名单里的人发的消息一律忽略，不回复。允许名单为空时，谁的消息都不回。
 
 ## 准备
 
@@ -17,7 +21,7 @@
 - 本机装好并登录 `openmausbot` 命令行（`openmausbot bots` 能列出你的 bot）。
 - 一个飞书开放平台（或国际版 Lark）的企业自建应用：
   1. 「应用能力」开启 **机器人**。
-  2. 「权限管理」开通 `im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`。想在话题里不 @ 也能续聊，再开通「获取群组中所有消息」（`im:message.group_msg`）；不开的话，话题里每条也要 @机器人。
+  2. 「权限管理」开通 `im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`。想在群的话题里不 @ 也能续聊，再开通 `im:message.group_msg`（权限名「获取群组中所有消息」）；不开的话，话题里每条也要 @机器人。
   3. 「事件与回调 → 事件配置」选择 **使用长连接接收事件**，添加 `im.message.receive_v1`。用确认模式或「停止」按钮时，在「回调配置」选择长连接并添加 `card.action.trigger`。
   4. 创建版本并发布。
 - 1Password CLI（`op`），以及一个名为 `feishu-bridge` 的 1Password Environment，里面放两个变量：`FEISHU_APP_ID`、`FEISHU_APP_SECRET`。
@@ -44,15 +48,34 @@ cp examples/config.example.json ~/.feishu-bridge/config.json
 
 可选环境变量：`FEISHU_BRIDGE_CONFIRM=1` 时，每条消息先发一张确认卡，发起人点「确认」后才转给 MausBot。
 
+### 从旧版环境变量迁移
+
+旧版用环境变量的两项设置，服务**已不再读取**，要搬进配置文件：
+
+| 旧环境变量 | 配置文件字段 | 例子 |
+|---|---|---|
+| `FEISHU_BRIDGE_ALLOWED_OPEN_IDS=ou_a,ou_b`（逗号分隔） | `allowedOpenIds` | `"allowedOpenIds": ["ou_a", "ou_b"]` |
+| `FEISHU_DOMAIN=lark` | `domain` | `"domain": "lark"`（不写就是 `"feishu"`） |
+
+搬好后把这两个旧变量从启动环境（shell 配置、plist 等）里删掉，免得以为还在生效。允许名单只按配置文件算：没搬过去的话，配置里的 `allowedOpenIds` 为空，谁的消息都不回。
+
 ## 启动
+
+先构建：
 
 ```sh
 npm ci
 npm run build
-FEISHU_BRIDGE_OP_ENVIRONMENT=<feishu-bridge 这个 Environment 的 ID> examples/start-with-op.sh
 ```
 
-`examples/start-with-op.sh` 用 `op run --environment` 把两个飞书凭据注入到服务进程的环境变量里，不落盘、不打印。Environment ID 在 1Password 应用的 Developer → View Environments 里复制。
+再设置 `feishu-bridge` 这个 Environment 的 ID（在 1Password 应用的 Developer → View Environments 里复制，替换单引号里的文字，**保留单引号**），然后启动：
+
+```sh
+export FEISHU_BRIDGE_OP_ENVIRONMENT='粘贴 Environment ID'
+examples/start-with-op.sh
+```
+
+`examples/start-with-op.sh` 用 `op run --environment` 把两个飞书凭据注入到服务进程的环境变量里，不落盘、不打印。凭据只认这个 Environment：脚本会先清掉当前 shell 里已有的 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`，Environment 里缺哪项，服务就报缺哪项并拒绝启动，不会用上旧应用的凭据。
 
 不用 1Password 时，自己导出这两个环境变量后运行 `npm start` 也可以。
 
@@ -60,13 +83,20 @@ FEISHU_BRIDGE_OP_ENVIRONMENT=<feishu-bridge 这个 Environment 的 ID> examples/
 
 ## 开机自启（launchd，可选）
 
-仓库里只放了模板 `examples/feishu-bridge.plist.example`，不会自动安装。需要时自己：
+仓库里只放了模板 `examples/feishu-bridge.plist.example`，不会自动安装。**是否安装由 Kinso 决定**；本仓库和代为干活的 agent 都不会自行安装或加载它。
+
+模板的行为（加载前先看清）：
+
+- **加载即启动**：模板设了 `RunAtLoad`，`launchctl bootstrap` 加载的那一刻服务就会启动并连上飞书，之后每次登录也会自动启动。
+- **非零退出会被重启**：`KeepAlive` 里 `SuccessfulExit=false`，启动失败、飞书连接断开等非零退出都会被 launchd 重新拉起；收到 SIGINT/SIGTERM 正常停止（退出码 0）不重启。
+- **30 秒是启动节流间隔**（`ThrottleInterval`）：launchd 两次启动之间至少隔 30 秒。不是「退出后固定等 30 秒」：上次启动已超过 30 秒就会立即重启，刚启动就失败的会等到满 30 秒再拉起。启动失败的配置会这样每 30 秒左右重试一次，直到修好或卸载。
+
+决定安装时：
 
 1. 复制到 `~/Library/LaunchAgents/local.feishu-bridge.plist`，把 `__REPO_DIR__`、`__HOME__`、`__OP_ENVIRONMENT_ID__` 换成实际值，按需调整 `PATH`（要能找到 `node`、`op`、`openmausbot`）。
 2. 后台进程没法让 1Password 应用弹窗解锁，需要一个只能读 `feishu-bridge` Environment 的服务账号：把它的令牌存进 `~/.feishu-bridge/op-token` 并 `chmod 600`。令牌不要写进 plist 或仓库。
-3. 用 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.feishu-bridge.plist` 加载；日志在 `~/Library/Logs/feishu-bridge.log`。
-
-模板设置为：异常退出（退出码 1）30 秒后自动重启，正常停止（退出码 0）不重启。
+3. 用 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.feishu-bridge.plist` 加载（**会立即启动**）；日志在 `~/Library/Logs/feishu-bridge.log`。
+4. 停用并卸载：`launchctl bootout gui/$(id -u)/local.feishu-bridge`。
 
 ## 开发
 
