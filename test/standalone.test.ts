@@ -101,6 +101,14 @@ async function storedLinks(dir: string): Promise<Record<string, { mausbotThreadI
   return (JSON.parse(await readFile(path.join(dir, 'threads.json'), 'utf8')) as { links: Record<string, { mausbotThreadId: string }> }).links
 }
 
+async function stateFile(dir: string): Promise<{ links: Record<string, unknown>; pending?: Record<string, unknown> } | undefined> {
+  try {
+    return JSON.parse(await readFile(path.join(dir, 'threads.json'), 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
 describe('standalone service: Feishu → MausBot', () => {
   it('a new @mention opens a new MausBot conversation with the Chief of Staff and replies in the topic', async () => {
     const h = await harness({
@@ -274,7 +282,7 @@ describe('standalone service: Feishu → MausBot', () => {
     const h = await harness(
       {
         send: [
-          { exit: 0, stdout: sentDoc('th-1', T0) },
+          { exit: 0, stdout: sentDoc('th-1', T0), delayMs: 800 },
           { exit: 0, stdout: sentDoc('th-1', T0 + 100) }
         ],
         wait: [
@@ -284,9 +292,10 @@ describe('standalone service: Feishu → MausBot', () => {
       },
       { bot: BOT_ID }
     )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(async () => Boolean((await stateFile(h.dir))?.pending?.omt_om_1), 'recovery record written')
     await chmod(h.dir, 0o500)
     try {
-      await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
       await until(() => h.patches().some((p) => p.includes('第一次回复')), 'first reply')
       const first = h.patches().find((p) => p.includes('第一次回复'))!
       assert.match(first, /没能存进状态文件/)
@@ -305,6 +314,99 @@ describe('standalone service: Feishu → MausBot', () => {
     await until(() => h.patches().some((p) => p.includes('存好之后接上了')), 'continued after the save')
     assert.deepEqual(await sendTasks(h.fake), ['new', 'th-1'])
     assert.equal((await storedLinks(h.dir)).omt_om_1?.mausbotThreadId, 'th-1')
+    await h.stop()
+  })
+
+  it('on a graceful stop, a queued follow-up is not sent and its sender is told to resend', async () => {
+    const h = await harness(
+      {
+        send: [
+          { exit: 0, stdout: sentDoc('th-1', T0), delayMs: 5000 },
+          { exit: 0, stdout: sentDoc('th-1', T0 + 100) }
+        ]
+      },
+      { bot: BOT_ID }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(async () => (await sendTasks(h.fake)).length === 1, 'first message being sent')
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '再补一句', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => h.replies().some((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('已排队')), 'queued notice')
+
+    await h.stop()
+    const notice = h.replies().find((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('没有送到 MausBot'))
+    assert.ok(notice, 'the queued sender is told the message was not sent')
+    assert.match(JSON.stringify(notice!.data), /请稍后重发/)
+    assert.equal((notice!.data as { reply_in_thread?: boolean }).reply_in_thread, true, 'in the original topic')
+    const sends = (await h.fake.calls()).filter((c) => c.args[0] === 'send')
+    assert.deepEqual(sends.map((c) => c.stdin), ['第一句'], 'the queued follow-up never reached MausBot')
+  })
+
+  it('after a failed link save and a restart, a follow-up without @ finds the conversation and continues it', async () => {
+    const h = await harness(
+      {
+        send: [{ exit: 0, stdout: sentDoc('th-1', T0), delayMs: 800 }],
+        wait: [{ exit: 0, stdout: waitDoc('th-1', [botText('m1', T0 + 5, '第一次回复')]) }]
+      },
+      { bot: BOT_ID }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(async () => Boolean((await stateFile(h.dir))?.pending?.omt_om_1), 'recovery record written')
+    await chmod(h.dir, 0o500)
+    try {
+      await until(() => h.patches().some((p) => p.includes('第一次回复')), 'first reply')
+      assert.match(h.patches().find((p) => p.includes('第一次回复'))!, /没能存进状态文件/)
+    } finally {
+      await chmod(h.dir, 0o700)
+    }
+    const firstSend = (await h.fake.calls()).find((c) => c.args[0] === 'send')!
+    const title = firstSend.args[firstSend.args.indexOf('--title') + 1]!
+    assert.match(title, /^\[fb-[0-9a-f]{10}\] 第一句$/)
+    const saved = await stateFile(h.dir)
+    assert.deepEqual(Object.keys(saved?.links ?? {}), [], 'the link itself was not saved')
+    assert.ok(!JSON.stringify(saved).includes('第一句'), 'the recovery record holds no message text')
+    await h.stop()
+
+    const again = await harness(
+      {
+        threads: [
+          {
+            exit: 0,
+            stdout: {
+              bot: { id: BOT_ID, name: '幕僚长' },
+              threads: [
+                { id: 'th-other', title: '[fb-0000000000] 别的话题' },
+                { id: 'th-1', title }
+              ]
+            }
+          }
+        ],
+        send: [{ exit: 0, stdout: sentDoc('th-1', T0 + 100) }],
+        wait: [{ exit: 0, stdout: waitDoc('th-1', [botText('m2', T0 + 105, '重启后接上了原对话')]) }]
+      },
+      { bot: BOT_ID },
+      h.dir
+    )
+    await again.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '还在吗', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => again.patches().some((p) => p.includes('重启后接上了原对话')), 'continued after restart')
+    assert.deepEqual(await verbs(again.fake), ['threads', 'send', 'wait'])
+    assert.deepEqual(await sendTasks(again.fake), ['th-1'], 'no new conversation')
+    const after = await stateFile(h.dir)
+    assert.equal((after?.links.omt_om_1 as { mausbotThreadId?: string } | undefined)?.mausbotThreadId, 'th-1')
+    assert.equal(after?.pending, undefined, 'the recovery record is replaced by the link')
+    await again.stop()
+  })
+
+  it('when even the recovery record cannot be written it reports the error and sends nothing', async () => {
+    const h = await harness({ send: [{ exit: 0, stdout: sentDoc('th-1', T0) }] }, { bot: BOT_ID })
+    await chmod(h.dir, 0o500)
+    try {
+      await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+      await until(() => h.patches().some((p) => p.includes('这条先不发给 MausBot')), 'error card')
+      assert.match(h.patches().find((p) => p.includes('这条先不发给 MausBot'))!, /template\W+red/)
+      assert.deepEqual(await sendTasks(h.fake), [], 'nothing was sent')
+    } finally {
+      await chmod(h.dir, 0o700)
+    }
     await h.stop()
   })
 

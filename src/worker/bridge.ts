@@ -95,6 +95,7 @@ interface PendingConfirm {
 
 const CONFIRM_TTL_MS = 30 * 60_000
 const STOPPED_BODY = '已停止等待回复。MausBot 里的任务可能还在继续，结果可以到 MausBot 里查看。'
+const SHUTDOWN_NOTICE = '桥正在停止（重启），这条没有送到 MausBot，请稍后重发。'
 
 export class BridgeService {
   private readonly allowed: Set<string>
@@ -116,10 +117,20 @@ export class BridgeService {
     return this.running.size
   }
 
-  /** Cancels every running reply and drops queued ones (shutdown). */
-  abortAll(): void {
+  /**
+   * Cancels every running reply, tells the sender of each message not yet sent that it was dropped,
+   * and waits (up to `timeoutMs`) for those replies to go out. The queue lives only in this process.
+   */
+  async shutdown(timeoutMs = 10_000): Promise<void> {
     this.stopped = true
     for (const task of this.running.values()) task.controller.abort()
+    let timer: NodeJS.Timeout | undefined
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs)
+      timer.unref()
+    })
+    await Promise.race([Promise.all([...this.topics].map((topic) => topic.tail)), timeout])
+    clearTimeout(timer)
   }
 
   handleMessage = async (client: Lark.Client, msg: ParsedFeishuMessage): Promise<void> => {
@@ -274,13 +285,19 @@ export class BridgeService {
     try {
       const ctx = await prepare()
       if (!ctx) return
-      if (turn.queued()) {
+      if (turn.queued() && !this.stopped) {
         await this.replyText(client, ctx, '上一条还在处理，这条已排队，处理完会接着发给 MausBot。').catch((err) => {
           this.opts.logs.error('bridge', `Could not send the queued notice: ${String(err)}`)
         })
       }
       await turn.previous
-      if (this.stopped) return
+      if (this.stopped) {
+        this.opts.logs.info('bridge', `Message ${ctx.sourceId} was not sent: the bridge is stopping.`)
+        await this.replyText(client, ctx, SHUTDOWN_NOTICE).catch((err) => {
+          this.opts.logs.error('bridge', `Could not send the shutdown notice: ${String(err)}`)
+        })
+        return
+      }
       await this.run(client, ctx, turn.topic)
     } finally {
       await turn.previous

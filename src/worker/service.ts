@@ -165,7 +165,7 @@ async function connect(
     fatal,
     stop: async () => {
       connection.stop()
-      service.abortAll()
+      await service.shutdown()
       await threads?.close()
     }
   }

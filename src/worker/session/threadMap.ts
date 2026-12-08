@@ -9,9 +9,18 @@ export interface ThreadLink {
   updatedAt: number
 }
 
+/** Written before a topic's first message goes to MausBot; replaced by its link once that is saved. */
+export interface PendingTopic {
+  /** The --send-id of that first message. */
+  sendId: string
+  chatId: string
+  createdAt: number
+}
+
 interface ThreadMapFile {
   version: 1
   links: Record<string, ThreadLink>
+  pending?: Record<string, PendingTopic>
 }
 
 interface LockOwner {
@@ -46,6 +55,16 @@ function isLink(value: unknown): value is ThreadLink {
   )
 }
 
+function isPending(value: unknown): value is PendingTopic {
+  return (
+    isPlainObject(value) &&
+    typeof value.sendId === 'string' &&
+    value.sendId.length > 0 &&
+    typeof value.chatId === 'string' &&
+    Number.isFinite(value.createdAt)
+  )
+}
+
 function parseOwner(text: string): LockOwner | undefined {
   try {
     const raw = JSON.parse(text) as unknown
@@ -77,6 +96,7 @@ function processAlive(pid: number): boolean {
  */
 export class ThreadMap {
   private links = new Map<string, ThreadLink>()
+  private pendingTopics = new Map<string, PendingTopic>()
   private writing: Promise<void> = Promise.resolve()
   private owner: LockOwner | undefined
   private readonly lockFile: string
@@ -92,7 +112,9 @@ export class ThreadMap {
     await mkdir(path.dirname(this.file), { recursive: true })
     await this.acquireLock()
     try {
-      this.links = await this.readFile()
+      const { links, pending } = await this.readFile()
+      this.links = links
+      this.pendingTopics = pending
     } catch (err) {
       await this.close()
       throw err
@@ -119,8 +141,33 @@ export class ThreadMap {
     return this.links.size
   }
 
+  getPending(topic: string): PendingTopic | undefined {
+    return this.pendingTopics.get(topic)
+  }
+
+  /** Records that a topic's first message is about to be sent; kept in memory only if the write succeeds. */
+  async setPending(topic: string, sendId: string, chatId: string): Promise<void> {
+    if (!this.owner) throw new ThreadMapError(`Thread map is not loaded: ${this.file}`)
+    const previous = this.pendingTopics.get(topic)
+    this.pendingTopics.set(topic, { sendId, chatId, createdAt: Date.now() })
+    try {
+      await this.persist()
+    } catch (err) {
+      if (previous) this.pendingTopics.set(topic, previous)
+      else this.pendingTopics.delete(topic)
+      throw err
+    }
+  }
+
+  async clearPending(topic: string): Promise<void> {
+    if (!this.owner) throw new ThreadMapError(`Thread map is not loaded: ${this.file}`)
+    if (!this.pendingTopics.delete(topic)) return
+    await this.persist()
+  }
+
   async set(anchor: string, mausbotThreadId: string, chatId: string): Promise<void> {
     if (!this.owner) throw new ThreadMapError(`Thread map is not loaded: ${this.file}`)
+    this.pendingTopics.delete(anchor)
     const now = Date.now()
     const existing = this.links.get(anchor)
     this.links.set(anchor, {
@@ -132,12 +179,12 @@ export class ThreadMap {
     await this.persist()
   }
 
-  private async readFile(): Promise<Map<string, ThreadLink>> {
+  private async readFile(): Promise<{ links: Map<string, ThreadLink>; pending: Map<string, PendingTopic> }> {
     let raw: string
     try {
       raw = await readFile(this.file, 'utf8')
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return new Map()
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { links: new Map(), pending: new Map() }
       throw err
     }
     let parsed: unknown
@@ -164,7 +211,19 @@ export class ThreadMap {
         updatedAt: value.updatedAt
       })
     }
-    return links
+    const pending = new Map<string, PendingTopic>()
+    if (parsed.pending !== undefined) {
+      if (!isPlainObject(parsed.pending)) {
+        throw new ThreadMapError(`Thread map file has an invalid "pending" object; fix or move it aside: ${this.file}`)
+      }
+      for (const [topic, value] of Object.entries(parsed.pending)) {
+        if (!topic || !isPending(value)) {
+          throw new ThreadMapError(`Thread map file has an invalid pending entry "${topic}"; fix or move it aside: ${this.file}`)
+        }
+        if (!links.has(topic)) pending.set(topic, { sendId: value.sendId, chatId: value.chatId, createdAt: value.createdAt })
+      }
+    }
+    return { links, pending }
   }
 
   private async acquireLock(): Promise<void> {
@@ -251,7 +310,11 @@ export class ThreadMap {
   }
 
   private persist(): Promise<void> {
-    const snapshot: ThreadMapFile = { version: 1, links: Object.fromEntries(this.links) }
+    const snapshot: ThreadMapFile = {
+      version: 1,
+      links: Object.fromEntries(this.links),
+      ...(this.pendingTopics.size ? { pending: Object.fromEntries(this.pendingTopics) } : {})
+    }
     const owner = this.owner
     this.writing = this.writing.catch(() => {}).then(async () => {
       if (!owner || !(await this.lockHeldBy(owner))) {
