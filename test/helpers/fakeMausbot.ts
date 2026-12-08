@@ -32,7 +32,8 @@ export async function createFakeMausbot(script: FakeScript): Promise<FakeMausbot
   const scriptFile = path.join(dir, 'script.json')
   const logFile = path.join(dir, 'calls.jsonl')
   const counterFile = path.join(dir, 'counters.json')
-  const binaryPath = path.join(dir, 'openmausbot')
+  // .cjs keeps the script CommonJS even if TMPDIR sits under a "type": "module" package.
+  const binaryPath = path.join(dir, 'openmausbot.cjs')
   const source = `#!${process.execPath}
 const fs = require('node:fs')
 const args = process.argv.slice(2)

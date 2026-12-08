@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, stat } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { chmod, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
@@ -10,8 +11,8 @@ import {
   pickBotReplies,
   resolveChiefOfStaff
 } from '../src/worker/agents/mausbot.ts'
-import { ThreadMap } from '../src/worker/session/threadMap.ts'
-import { ConfigError, parseConfig, readCredentials } from '../src/worker/config.ts'
+import { ThreadMap, ThreadMapError, ThreadMapLockedError } from '../src/worker/session/threadMap.ts'
+import { ConfigError, loadConfig, parseConfig, readCredentials } from '../src/worker/config.ts'
 import { BOT_ID, createFakeMausbot, sentDoc, waitDoc } from './helpers/fakeMausbot.ts'
 
 const T0 = 1_800_000_000_000
@@ -134,6 +135,49 @@ describe('MausBot CLI adapter', () => {
     assert.deepEqual(await resolveChiefOfStaff(cliExec(fake.binaryPath)), { id: BOT_ID, name: 'MausBot' })
   })
 
+  it('turns a missing CLI into a failed send with an actionable hint', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'no-cli-'))
+    const missing = path.join(dir, 'openmausbot')
+    const client = new MausBotClient({ exec: cliExec(missing), bot: 'MausBot' })
+    const outcome = await client.ask({ text: 'hi', sendId: 'feishu-om_x' })
+    assert.equal(outcome.kind, 'failed')
+    assert.ok(outcome.kind === 'failed')
+    assert.equal(outcome.stage, 'send')
+    assert.equal(outcome.exitCode, null)
+    assert.equal(outcome.startError, 'ENOENT')
+    assert.match(outcome.detail, /not found/)
+    assert.match(outcome.detail, /openmausbotPath/)
+    await assert.rejects(resolveChiefOfStaff(cliExec(missing)), /not found/)
+  })
+
+  it('turns a non-executable CLI into a failed result at the stage it hit', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'noexec-cli-'))
+    const notExecutable = path.join(dir, 'openmausbot')
+    await writeFile(notExecutable, '#!/bin/sh\nexit 0\n', 'utf8')
+    await chmod(notExecutable, 0o644)
+    const client = new MausBotClient({ exec: cliExec(notExecutable), bot: 'MausBot' })
+    const outcome = await client.ask({ text: 'hi', threadId: 'th-1', sendId: 'feishu-om_y' })
+    assert.ok(outcome.kind === 'failed')
+    assert.equal(outcome.stage, 'send')
+    assert.equal(outcome.threadId, 'th-1')
+    assert.equal(outcome.startError, 'EACCES')
+    assert.match(outcome.detail, /not executable/)
+
+    // A start failure after send is reported at that stage.
+    const fake = await createFakeMausbot({ send: [{ exit: 0, stdout: sentDoc('th-2', T0) }] })
+    const runFake = cliExec(fake.binaryPath)
+    const runBroken = cliExec(notExecutable)
+    const mixed = new MausBotClient({
+      exec: (args, stdin) => (args[0] === 'send' ? runFake(args, stdin) : runBroken(args, stdin)),
+      bot: 'MausBot'
+    })
+    const waitFailed = await mixed.ask({ text: 'hi', sendId: 'feishu-om_z' })
+    assert.ok(waitFailed.kind === 'failed')
+    assert.equal(waitFailed.stage, 'wait')
+    assert.equal(waitFailed.threadId, 'th-2')
+    assert.equal(waitFailed.startError, 'EACCES')
+  })
+
   it('parses the final JSON document even after stray lines', () => {
     assert.deepEqual(parseJsonDocument('progress\n{\n  "a": 1\n}\n'), { a: 1 })
     assert.equal(parseJsonDocument('not json'), undefined)
@@ -151,6 +195,8 @@ describe('ThreadMap', () => {
     await first.set('om_root_1', 'th-1', 'oc_1')
     await first.set('om_root_2', 'th-2', 'oc_1')
 
+    await first.close()
+
     const second = new ThreadMap(file)
     await second.load()
     assert.equal(second.get('om_root_1')?.mausbotThreadId, 'th-1')
@@ -158,6 +204,68 @@ describe('ThreadMap', () => {
     assert.equal(second.has('om_root_3'), false)
     assert.equal((await stat(file)).mode & 0o777, 0o600)
     assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 1)
+    await second.close()
+  })
+
+  it('allows one writer per state file and refuses a second instance', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-lock-'))
+    const file = path.join(dir, 'threads.json')
+    const first = new ThreadMap(file)
+    await first.load()
+    await first.set('om_a', 'th-a', 'oc_1')
+
+    const second = new ThreadMap(file)
+    await assert.rejects(second.load(), ThreadMapLockedError)
+    await assert.rejects(second.set('om_b', 'th-b', 'oc_1'), ThreadMapError)
+
+    await first.set('om_c', 'th-c', 'oc_1')
+    await first.close()
+
+    await second.load()
+    await second.set('om_b', 'th-b', 'oc_1')
+    const links = JSON.parse(await readFile(file, 'utf8')).links
+    assert.deepEqual(Object.keys(links).sort(), ['om_a', 'om_b', 'om_c'])
+    await second.close()
+  })
+
+  it('takes over a lock left by a dead process, and stops writing if the lock is lost', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-stale-'))
+    const file = path.join(dir, 'threads.json')
+    const dead = spawnSync(process.execPath, ['-e', '']).pid
+    await writeFile(`${file}.lock`, JSON.stringify({ pid: dead, token: 'old' }), 'utf8')
+    const map = new ThreadMap(file)
+    await map.load()
+    await map.set('om_a', 'th-a', 'oc_1')
+
+    // Someone else (alive) now holds the lock: the old owner must not write.
+    await writeFile(`${file}.lock`, JSON.stringify({ pid: process.pid, token: 'other' }), 'utf8')
+    await assert.rejects(map.set('om_b', 'th-b', 'oc_1'), ThreadMapLockedError)
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(file, 'utf8')).links), ['om_a'])
+  })
+
+  it('refuses a damaged state file and leaves it untouched', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-bad-'))
+    const file = path.join(dir, 'threads.json')
+    const valid = { mausbotThreadId: 'th', chatId: 'oc', createdAt: 1, updatedAt: 1 }
+    const damaged = [
+      '{not json',
+      JSON.stringify({ version: 2, links: {} }),
+      JSON.stringify({ links: {} }),
+      JSON.stringify({ version: 1, links: [] }),
+      JSON.stringify({ version: 1 }),
+      JSON.stringify({ version: 1, links: { om_a: { ...valid, mausbotThreadId: '' } } }),
+      JSON.stringify({ version: 1, links: { om_a: { ...valid, chatId: 3 } } }),
+      JSON.stringify({ version: 1, links: { om_a: { ...valid, updatedAt: 'x' } } })
+    ]
+    for (const text of damaged) {
+      await writeFile(file, text, 'utf8')
+      const map = new ThreadMap(file)
+      await assert.rejects(map.load(), ThreadMapError, text)
+      await assert.rejects(map.set('om_new', 'th-new', 'oc'), ThreadMapError)
+      assert.equal(await readFile(file, 'utf8'), text)
+      // A failed load releases its lock so a fixed file can be loaded.
+      await assert.rejects(stat(`${file}.lock`), { code: 'ENOENT' })
+    }
   })
 })
 
@@ -178,6 +286,21 @@ describe('Bridge config', () => {
     assert.throws(() => parseConfig({ allowedOpenIds: 'ou_1' }, '/'), ConfigError)
     assert.throws(() => parseConfig({ domain: 'slack' }, '/'), ConfigError)
     assert.throws(() => parseConfig([], '/'), ConfigError)
+  })
+
+  it('reports invalid JSON without quoting the file content', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fbcfg-'))
+    const file = path.join(dir, 'config.json')
+    const fakeSecret = 'FAKE-SECRET-9f8e7d6c5b4a'
+    await writeFile(file, `{"bot": "MausBot", "appSecret": "${fakeSecret}" oops}`, 'utf8')
+    await assert.rejects(loadConfig(file), (err: Error) => {
+      assert.ok(err instanceof ConfigError)
+      assert.ok(!err.message.includes(fakeSecret))
+      assert.ok(!err.message.includes('oops'))
+      assert.ok(err.message.includes(file))
+      assert.match(err.message, /not valid JSON/)
+      return true
+    })
   })
 
   it('reads Feishu credentials only from the environment', () => {

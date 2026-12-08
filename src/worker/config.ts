@@ -87,8 +87,9 @@ export async function loadConfig(file: string): Promise<BridgeConfig> {
   let raw: unknown
   try {
     raw = JSON.parse(text)
-  } catch (err) {
-    throw new ConfigError(`Config file is not valid JSON (${file}): ${(err as Error).message}`)
+  } catch {
+    // The parser's message quotes file content, which may include a pasted credential.
+    throw new ConfigError(`Config file is not valid JSON: ${file}`)
   }
   return parseConfig(raw, path.dirname(file))
 }
