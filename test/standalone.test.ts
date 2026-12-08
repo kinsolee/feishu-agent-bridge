@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, readFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
+import { conversationTag } from '../src/worker/agents/mausbot.ts'
 import type { BridgeConfig } from '../src/worker/config.ts'
 import { FeishuConnection } from '../src/worker/feishu/connection.ts'
 import { startBridge, type RunningBridge } from '../src/worker/service.ts'
@@ -30,8 +31,15 @@ async function until(check: () => boolean | Promise<boolean>, label: string): Pr
 }
 
 /** The real service over a fake Feishu socket, fake REST and a fake openmausbot executable. */
-async function harness(script: FakeScript, overrides: Partial<BridgeConfig> = {}, stateDir?: string) {
+async function harness(
+  script: FakeScript,
+  overrides: Partial<BridgeConfig> = {},
+  stateDir?: string,
+  options: { holdCardUpdates?: boolean } = {}
+) {
   const dir = stateDir ?? (await mkdtemp(path.join(os.tmpdir(), 'fb-standalone-')))
+  let releaseCardUpdates = () => {}
+  const cardUpdatesHeld = new Promise<void>((resolve) => (releaseCardUpdates = resolve))
   const fake = await createFakeMausbot(script)
   const lines: string[] = []
   const logs = new LogStore((line) => lines.push(line))
@@ -47,7 +55,9 @@ async function harness(script: FakeScript, overrides: Partial<BridgeConfig> = {}
       const thread = inThread ? (threadOf.get(target) ?? `omt_${target}`) : undefined
       return { code: 0, data: { message_id: `om_reply_${++replyNo}`, ...(thread ? { thread_id: thread } : {}) } }
     }
-    if (call.method === 'patch') return { code: 0, data: {} }
+    if (call.method === 'patch') {
+      return options.holdCardUpdates ? cardUpdatesHeld.then(() => ({ code: 0, data: {} })) : { code: 0, data: {} }
+    }
     throw new Error(`unexpected ${call.method} ${call.url}`)
   })
   const config: BridgeConfig = {
@@ -73,6 +83,7 @@ async function harness(script: FakeScript, overrides: Partial<BridgeConfig> = {}
     lines,
     calls,
     patches,
+    releaseCardUpdates,
     deliver: (msg: Parameters<typeof textMessage>[0]) => {
       if (msg.threadId) threadOf.set(msg.messageId, msg.threadId)
       return ws.sockets[0]!.deliver(textMessage(msg))
@@ -341,6 +352,33 @@ describe('standalone service: Feishu → MausBot', () => {
     assert.deepEqual(sends.map((c) => c.stdin), ['第一句'], 'the queued follow-up never reached MausBot')
   })
 
+  it('on a stop, a queued follow-up is told to resend even while the card ahead of it never finishes updating', async () => {
+    const h = await harness(
+      { send: [{ exit: 0, stdout: sentDoc('th-1', T0), delayMs: 5000 }] },
+      { bot: BOT_ID },
+      undefined,
+      { holdCardUpdates: true }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(async () => (await sendTasks(h.fake)).length === 1, 'first message being sent')
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '再补一句', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => h.replies().some((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('已排队')), 'queued notice')
+
+    const started = Date.now()
+    const shutdown = h.running.service.shutdown(3000)
+    await until(() => h.patches().length > 0, 'the first card update is stuck')
+    await until(
+      () => h.replies().some((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('没有送到 MausBot')),
+      'resend notice while the card update is still stuck'
+    )
+    await shutdown
+    assert.ok(Date.now() - started < 4500, 'the stop still gives up after its time limit')
+    h.releaseCardUpdates()
+    const sends = (await h.fake.calls()).filter((c) => c.args[0] === 'send')
+    assert.deepEqual(sends.map((c) => c.stdin), ['第一句'], 'the queued follow-up never reached MausBot')
+    await h.stop()
+  })
+
   it('after a failed link save and a restart, a follow-up without @ finds the conversation and continues it', async () => {
     const h = await harness(
       {
@@ -394,6 +432,30 @@ describe('standalone service: Feishu → MausBot', () => {
     assert.equal((after?.links.omt_om_1 as { mausbotThreadId?: string } | undefined)?.mausbotThreadId, 'th-1')
     assert.equal(after?.pending, undefined, 'the recovery record is replaced by the link')
     await again.stop()
+  })
+
+  it('after a restart, when the title lookup finds nothing it keeps the recovery record, points to the original and opens nothing', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fb-standalone-'))
+    const pending = { omt_om_1: { sendId: 'feishu-om_1', chatId: 'oc_1', createdAt: T0 } }
+    await writeFile(path.join(dir, 'threads.json'), JSON.stringify({ version: 1, links: {}, pending }))
+    const tag = conversationTag('feishu-om_1')
+    const renamed = { exit: 0, stdout: { bot: { id: BOT_ID, name: '幕僚长' }, threads: [{ id: 'th-1', title: '改过名的对话' }] } }
+    const h = await harness({ threads: [renamed, renamed], send: [{ exit: 0, stdout: sentDoc('th-2', T0) }] }, { bot: BOT_ID }, dir)
+
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '还在吗', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => h.patches().some((p) => p.includes('没找到那个对话')), 'not-found notice')
+    const card = h.patches().find((p) => p.includes('没找到那个对话'))!
+    assert.match(card, /template\W+red/, 'shown as an error card')
+    assert.ok(card.includes(`[${tag}]`), 'names the title to look for')
+    assert.match(card, /核对原对话/)
+    assert.ok(h.replies().some((c) => c.url.includes('/om_2/reply')), 'answered in the original topic')
+
+    await h.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '再试一次', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => h.patches().filter((p) => p.includes('没找到那个对话')).length === 2, 'second notice')
+    assert.deepEqual(await verbs(h.fake), ['threads', 'threads'], 'nothing sent, no new conversation')
+    assert.deepEqual((await stateFile(dir))?.pending, pending, 'the recovery record is kept')
+    assert.deepEqual((await stateFile(dir))?.links, {})
+    await h.stop()
   })
 
   it('when even the recovery record cannot be written it reports the error and sends nothing', async () => {

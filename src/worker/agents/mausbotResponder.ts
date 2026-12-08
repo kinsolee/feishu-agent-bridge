@@ -53,6 +53,15 @@ const PENDING_SAVE_FAILED =
 const RECOVERY_LOOKUP_FAILED =
   '桥重启前这个话题已经开了 MausBot 对话，但现在没查到对话列表，这条先不发，免得另开对话。请稍后在这个话题里再发一次。'
 
+function recoveryNotFoundNotice(tag: string): string {
+  return (
+    `桥重启前这个话题的第一条消息已经发给过 MausBot（对话标题以 [${tag}] 开头），` +
+    '但现在按这个标题没找到那个对话，可能被改了名或删了。这条先不发，也不会另开对话。' +
+    `请到 MausBot 里核对原对话：要接着原对话，把它的标题改回以 [${tag}] 开头，再在这个话题里发一次；` +
+    '确认原对话已经没有了，请开一个新话题再 @ 我。'
+  )
+}
+
 /** One Feishu topic (thread) = one MausBot conversation, remembered in the thread map. */
 export function createMausBotResponder(opts: MausBotResponderOptions): MausBotResponder {
   const { client, threads, logs } = opts
@@ -71,20 +80,24 @@ export function createMausBotResponder(opts: MausBotResponderOptions): MausBotRe
     }
   }
 
-  /** After a restart: find the conversation a topic's first message created, from the tag in its title. */
+  /**
+   * After a restart, a topic with only a recovery record: the conversation id was never stored, and the
+   * CLI lists no field that ties a conversation to its first --send-id, so the title tag is the only lead.
+   */
   async function recover(topic: string, signal: AbortSignal): Promise<void> {
     const pending = threads.getPending(topic)
     if (!pending || threads.has(topic) || unsaved.has(topic)) return
-    const found = await client.findConversation(conversationTag(pending.sendId), signal)
+    const tag = conversationTag(pending.sendId)
+    const found = await client.findConversation(tag, signal)
     if (signal.aborted) return
     if (found.kind === 'failed') {
       logs.error('mausbot', `Could not list conversations to recover topic ${topic}`)
       throw new AgentReplyError(RECOVERY_LOOKUP_FAILED)
     }
     if (found.kind === 'not-found') {
-      logs.info('mausbot', `Topic ${topic}: its first message created no conversation; starting a new one.`)
-      await threads.clearPending(topic).catch(() => undefined)
-      return
+      // A renamed conversation looks the same as none: keep the record rather than open a second one.
+      logs.error('mausbot', `Topic ${topic}: no conversation titled [${tag}]; kept its recovery record, sent nothing.`)
+      throw new AgentReplyError(recoveryNotFoundNotice(tag))
     }
     logs.info('mausbot', `Recovered topic ${topic} → ${found.threadId}`)
     if (!(await save(topic, found.threadId, pending.chatId))) {

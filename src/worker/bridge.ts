@@ -102,6 +102,8 @@ export class BridgeService {
   private readonly running = new Map<string, { initiator: string; controller: AbortController }>()
   private readonly topics = new Set<ActiveTopic>()
   private stopped = false
+  private stopRequested!: () => void
+  private readonly stopping = new Promise<void>((resolve) => (this.stopRequested = resolve))
   private readonly pending = new Map<string, PendingConfirm>()
   private readonly enrich: typeof enrichIncomingMessage
   private readonly botKey: string
@@ -123,6 +125,7 @@ export class BridgeService {
    */
   async shutdown(timeoutMs = 10_000): Promise<void> {
     this.stopped = true
+    this.stopRequested()
     for (const task of this.running.values()) task.controller.abort()
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<void>((resolve) => {
@@ -290,7 +293,8 @@ export class BridgeService {
           this.opts.logs.error('bridge', `Could not send the queued notice: ${String(err)}`)
         })
       }
-      await turn.previous
+      // On a stop, a queued message is answered at once, without waiting for the turn ahead to finish its card.
+      await Promise.race([turn.previous, this.stopping])
       if (this.stopped) {
         this.opts.logs.info('bridge', `Message ${ctx.sourceId} was not sent: the bridge is stopping.`)
         await this.replyText(client, ctx, SHUTDOWN_NOTICE).catch((err) => {
