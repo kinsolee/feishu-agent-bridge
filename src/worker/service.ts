@@ -43,6 +43,8 @@ export interface StartDeps {
 export interface RunningBridge {
   service: BridgeService
   botOpenId: string
+  /** Settles with a sanitized reason if the connection ends for good after startup. */
+  fatal: Promise<string>
   stop(): void
 }
 
@@ -79,6 +81,8 @@ export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}):
     confirmBeforeSend: settings.confirmBeforeSend,
     botKey: settings.appId
   })
+  let reportFatal!: (reason: string) => void
+  const fatal = new Promise<string>((resolve) => (reportFatal = resolve))
   const connOpts: FeishuConnectionOptions = {
     appId: settings.appId,
     appSecret: settings.appSecret,
@@ -86,10 +90,56 @@ export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}):
     botOpenId: probed.botOpenId,
     logs,
     onMessage: service.handleMessage,
-    onCardAction: service.handleCardAction
+    onCardAction: service.handleCardAction,
+    onStateChange: (state, error) => {
+      if (state === 'reconnecting') logs.warn('bridge', 'Feishu connection dropped; reconnecting.')
+      if (state === 'error') reportFatal(logs.sanitize(error ?? 'unknown error'))
+    }
   }
   const connection = deps.createConnection ? deps.createConnection(connOpts) : new FeishuConnection(connOpts)
-  await connection.start()
+  try {
+    await connection.start()
+  } catch (err) {
+    connection.stop()
+    const reason = err instanceof Error ? err.message : String(err)
+    throw new StartupError(logs.sanitize(reason))
+  }
   logs.info('bridge', `Started for bot ${probed.botOpenId}; ${settings.allowedOpenIds.length} allowed sender(s).`)
-  return { service, botOpenId: probed.botOpenId, stop: () => connection.stop() }
+  return { service, botOpenId: probed.botOpenId, fatal, stop: () => connection.stop() }
+}
+
+export interface ProcessIo {
+  exit(code: number): void
+  error(line: string): void
+  onSignal(signal: 'SIGINT' | 'SIGTERM', handler: () => void): void
+}
+
+/**
+ * The process lifecycle behind `npm start`: exit 1 if startup fails or the
+ * connection later ends for good, so launchd sees a failure; exit 0 on a signal.
+ */
+export async function runService(env: NodeJS.ProcessEnv, deps: StartDeps, io: ProcessIo): Promise<void> {
+  let bridge: RunningBridge
+  try {
+    bridge = await startBridge(env, deps)
+  } catch (err) {
+    if (err instanceof StartupError) {
+      io.error(`[feishu-bridge] ${err.message}`)
+    } else {
+      io.error(`[feishu-bridge] Unexpected startup error (${err instanceof Error ? err.name : typeof err}).`)
+    }
+    io.exit(1)
+    return
+  }
+  let done = false
+  const finish = (code: number, line: string) => {
+    if (done) return
+    done = true
+    io.error(line)
+    bridge.stop()
+    io.exit(code)
+  }
+  io.onSignal('SIGINT', () => finish(0, '[feishu-bridge] SIGINT received, stopping.'))
+  io.onSignal('SIGTERM', () => finish(0, '[feishu-bridge] SIGTERM received, stopping.'))
+  void bridge.fatal.then((reason) => finish(1, `[feishu-bridge] Feishu connection ended: ${reason}`))
 }

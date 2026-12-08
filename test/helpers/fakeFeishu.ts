@@ -61,7 +61,13 @@ export interface FakeWs {
   deliver(data: unknown): Promise<unknown>
 }
 
-export function createFakeWsFactory(opts: { failStart?: () => boolean } = {}) {
+export function createFakeWsFactory(
+  opts: {
+    failStart?: () => boolean
+    /** Runs once the socket "connects"; defaults to calling onReady like the SDK. */
+    afterStart?: (params: WsClientParams) => void
+  } = {}
+) {
   const sockets: FakeWs[] = []
   const factory = (params: WsClientParams): WsClientLike => {
     const ws: FakeWs = {
@@ -77,6 +83,7 @@ export function createFakeWsFactory(opts: { failStart?: () => boolean } = {}) {
       async start({ eventDispatcher }) {
         if (opts.failStart?.()) throw new Error('handshake failed')
         ws.dispatcher = eventDispatcher
+        setTimeout(() => (opts.afterStart ?? ((p) => p.onReady?.()))(params), 0)
       },
       close() {
         ws.closed = true

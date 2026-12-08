@@ -140,6 +140,7 @@ export class FeishuConnection {
   private state: 'idle' | 'starting' | 'running' = 'idle'
   private readonly deduper = new MessageDeduper()
   private readonly logger: Lark.Logger
+  private pendingStart?: { resolve: () => void; reject: (err: Error) => void }
 
   constructor(private readonly opts: FeishuConnectionOptions) {
     opts.logs.registerSecret(opts.appSecret)
@@ -158,6 +159,10 @@ export class FeishuConnection {
     return this.state !== 'idle'
   }
 
+  /**
+   * Resolves once the long connection is ready (first onReady). Rejects, and
+   * leaves the connection idle, on a terminal error such as rejected credentials.
+   */
   async start(): Promise<void> {
     const { opts } = this
     if (this.state !== 'idle') throw new Error('Feishu connection is already started; call stop() first.')
@@ -168,10 +173,16 @@ export class FeishuConnection {
     const gen = ++this.generation
     this.state = 'starting'
     const current = () => this.generation === gen && this.state !== 'idle'
+    const readiness = new Promise<void>((resolve, reject) => {
+      this.pendingStart = { resolve, reject }
+    })
+    readiness.catch(() => {})
 
     const markConnected = () => {
       if (!current()) return
       opts.logs.info('feishu', `WebSocket connected (${opts.domain})`)
+      if (this.state === 'starting') this.state = 'running'
+      this.settleStart()
       opts.onStateChange?.('connected')
     }
     const params: WsClientParams = {
@@ -187,10 +198,14 @@ export class FeishuConnection {
       onReconnecting: () => {
         if (current()) opts.onStateChange?.('reconnecting')
       },
+      // The SDK only calls onError for terminal failures (rejected credentials,
+      // bad config, reconnects exhausted): it will not retry, so close for good.
       onError: (err) => {
         if (!current()) return
         const message = opts.logs.sanitize(err instanceof Error ? err.message : String(err))
         opts.logs.error('feishu', `WebSocket connection failed: ${message}`)
+        this.settleStart(new Error(`Feishu connection failed: ${message}`))
+        this.retire()
         opts.onStateChange?.('error', message)
       }
     }
@@ -233,14 +248,22 @@ export class FeishuConnection {
       if (this.generation === gen) this.retire()
       throw err
     }
-    if (this.generation === gen && this.state === 'starting') this.state = 'running'
+    await readiness
   }
 
   stop(): void {
     this.retire()
   }
 
+  private settleStart(err?: Error): void {
+    const pending = this.pendingStart
+    this.pendingStart = undefined
+    if (err) pending?.reject(err)
+    else pending?.resolve()
+  }
+
   private retire(): void {
+    this.settleStart(new Error('Feishu connection was stopped before it connected.'))
     this.generation++
     this.state = 'idle'
     const ws = this.wsClient

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { describe, it } from 'node:test'
+import * as Lark from '@larksuiteoapi/node-sdk'
 import { BridgeService, type AgentResponder } from '../src/worker/bridge.ts'
 import {
   FeishuConnection,
@@ -11,7 +12,8 @@ import {
 } from '../src/worker/feishu/connection.ts'
 import { parseFeishuMessageEvent, type ParsedFeishuMessage } from '../src/worker/feishu/messageParser.ts'
 import type { EnrichedInboundResult } from '../src/worker/feishu/multimodal.ts'
-import { startBridge, StartupError } from '../src/worker/service.ts'
+import { testFeishuConnection } from '../src/worker/feishu/testConnection.ts'
+import { runService, startBridge, StartupError, type ProcessIo } from '../src/worker/service.ts'
 import { LogStore } from '../src/worker/store/logStore.ts'
 import {
   APP_ID,
@@ -116,7 +118,7 @@ describe('FeishuConnection lifecycle', () => {
     const starting = conn.start()
     conn.stop()
     release()
-    await starting
+    await assert.rejects(starting, /stopped before it connected/)
     assert.equal(conn.running, false)
     await dispatcher!.invoke(textMessage({ messageId: 'om_x', senderOpenId: KINSO, text: 'x', chatType: 'p2p' }), {
       needCheck: false
@@ -502,5 +504,145 @@ describe('startBridge (offline smoke)', () => {
     const run = spawnSync(process.execPath, ['dist/feishu-bridge.mjs'], { cwd: process.cwd(), encoding: 'utf8', env, timeout: 10_000 })
     assert.equal(run.status, 1, run.stderr)
     assert.match(run.stderr, /Missing FEISHU_APP_ID and FEISHU_APP_SECRET in the environment/)
+  })
+})
+
+/** A real SDK WSClient whose endpoint lookup answers 514 (credentials rejected). */
+function rejectedWsFactory() {
+  const { http, calls } = createFakeHttp((call) => {
+    if (call.url.includes('/callback/ws/endpoint')) return { code: 514, msg: 'auth failed', data: {} }
+    throw new Error(`unexpected ${call.method} ${call.url}`)
+  })
+  return {
+    calls,
+    factory: (params: ConstructorParameters<typeof Lark.WSClient>[0]) => new Lark.WSClient({ ...params, httpInstance: http })
+  }
+}
+
+function captureIo() {
+  const codes: number[] = []
+  const errors: string[] = []
+  const signals: Partial<Record<'SIGINT' | 'SIGTERM', () => void>> = {}
+  const io: ProcessIo = {
+    exit: (code) => codes.push(code),
+    error: (line) => errors.push(line),
+    onSignal: (signal, handler) => {
+      signals[signal] = handler
+    }
+  }
+  return { io, codes, errors, signals }
+}
+
+describe('startup readiness and terminal errors', () => {
+  const env = { FEISHU_APP_ID: APP_ID, FEISHU_APP_SECRET: FAKE_SECRET, FEISHU_BRIDGE_ALLOWED_OPEN_IDS: KINSO }
+  const probe = async () => ({ ok: true, botOpenId: BOT_OPEN_ID })
+
+  it('a 514 from the handshake rejects start() and leaves the connection closed', async () => {
+    const ws = rejectedWsFactory()
+    const { conn, lines } = connection({ createWsClient: ws.factory })
+    await assert.rejects(conn.start(), /code=514/)
+    assert.equal(conn.running, false)
+    assert.ok(ws.calls.some((c) => c.url.includes('/callback/ws/endpoint')))
+    assert.ok(!lines.join('\n').includes(FAKE_SECRET))
+  })
+
+  it('npm start exits non-zero without printing Started when the handshake returns 514', async () => {
+    const { logs, lines } = captureLogs()
+    const ws = rejectedWsFactory()
+    const { io, codes, errors } = captureIo()
+    await runService(env, {
+      logs,
+      probe,
+      createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws.factory })
+    }, io)
+    assert.deepEqual(codes, [1])
+    const output = [...lines, ...errors].join('\n')
+    assert.doesNotMatch(output, /Started/)
+    assert.match(errors.join('\n'), /514/)
+    assert.ok(!output.includes(FAKE_SECRET))
+  })
+
+  it('reports Started only after the first onReady', async () => {
+    const { logs, lines } = captureLogs()
+    let ready: (() => void) | undefined
+    const ws = createFakeWsFactory({ afterStart: (p) => (ready = () => p.onReady?.()) })
+    let settled = false
+    const starting = startBridge(env, {
+      logs,
+      probe,
+      createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws.factory })
+    }).finally(() => (settled = true))
+    await eventually(() => ready !== undefined, 'socket started')
+    await settle()
+    assert.equal(settled, false)
+    assert.doesNotMatch(lines.join('\n'), /Started/)
+    ready!()
+    const running = await starting
+    assert.match(lines.join('\n'), /Started for bot ou_bot_1/)
+    running.stop()
+  })
+
+  it('exits 1 when the connection ends for good after startup, and 0 on SIGTERM', async () => {
+    let fail: (() => void) | undefined
+    const ws = createFakeWsFactory({
+      afterStart: (p) => {
+        p.onReady?.()
+        fail = () => p.onError?.(new Error('WebSocket reconnect exhausted after 3 attempts'))
+      }
+    })
+    const first = captureIo()
+    await runService(env, {
+      logs: captureLogs().logs,
+      probe,
+      createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws.factory })
+    }, first.io)
+    await eventually(() => fail !== undefined, 'connected')
+    assert.deepEqual(first.codes, [])
+    fail!()
+    await eventually(() => first.codes.length > 0, 'fatal exit')
+    assert.deepEqual(first.codes, [1])
+    assert.equal(ws.sockets[0]!.closed, true)
+    assert.match(first.errors.join('\n'), /reconnect exhausted/)
+
+    const second = captureIo()
+    const ws2 = createFakeWsFactory()
+    await runService(env, {
+      logs: captureLogs().logs,
+      probe,
+      createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws2.factory })
+    }, second.io)
+    second.signals.SIGTERM!()
+    assert.deepEqual(second.codes, [0])
+    assert.equal(ws2.sockets[0]!.closed, true)
+  })
+})
+
+describe('testFeishuConnection', () => {
+  it('uses the safe logger when the caller passes none, so a timeout does not print the App Secret', async () => {
+    const { http } = createFakeHttp((call) => {
+      throw Object.assign(new Error('timeout of 10000ms exceeded'), {
+        name: 'AxiosError',
+        code: 'ECONNABORTED',
+        config: { url: call.url, data: JSON.stringify({ app_id: APP_ID, app_secret: FAKE_SECRET }) }
+      })
+    })
+    const consoleOut: string[] = []
+    const saved = { log: console.log, error: console.error, warn: console.warn, info: console.info, debug: console.debug }
+    for (const key of Object.keys(saved) as (keyof typeof saved)[]) {
+      console[key] = (...args: unknown[]) => {
+        consoleOut.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a) ?? String(a))).join(' '))
+      }
+    }
+    let result
+    try {
+      result = await testFeishuConnection({ domain: 'feishu', appId: APP_ID, appSecret: FAKE_SECRET, httpInstance: http })
+    } finally {
+      Object.assign(console, saved)
+    }
+    assert.equal(result.ok, false)
+    const everything = [...consoleOut, result.error ?? ''].join('\n')
+    assert.ok(consoleOut.some((l) => l.includes('[lark-sdk]')), everything)
+    assert.ok(!everything.includes(FAKE_SECRET), everything)
+    assert.ok(!everything.includes('app_secret'), everything)
   })
 })

@@ -1,6 +1,8 @@
 import * as Lark from '@larksuiteoapi/node-sdk'
 import type { FeishuDomain, TestConnectionResult } from '../../shared/types'
+import { LogStore } from '../store/logStore'
 import { cacheBotIdentity } from './avatarCache'
+import { createSafeLarkLogger } from './safeLogger'
 
 export function resolveLarkDomain(domain: FeishuDomain): Lark.Domain {
   return domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu
@@ -53,15 +55,21 @@ export async function testFeishuConnection(params: {
   domain: FeishuDomain
   appId: string
   appSecret: string
+  /** Defaults to the safe logger: the SDK's own logger prints request bodies, App Secret included. */
   logger?: Lark.Logger
+  /** REST transport override (tests). */
+  httpInstance?: Lark.HttpInstance
 }): Promise<TestConnectionResult> {
+  const logs = new LogStore()
+  logs.registerSecret(params.appSecret)
   try {
     const client = new Lark.Client({
       appId: params.appId,
       appSecret: params.appSecret,
       domain: resolveLarkDomain(params.domain),
       loggerLevel: Lark.LoggerLevel.error,
-      ...(params.logger ? { logger: params.logger } : {})
+      logger: params.logger ?? createSafeLarkLogger(logs),
+      ...(params.httpInstance ? { httpInstance: params.httpInstance } : {})
     })
 
     const res = (await client.request({
@@ -105,7 +113,7 @@ export async function testFeishuConnection(params: {
     const message = err instanceof Error ? err.message : String(err)
     return {
       ok: false,
-      error: message
+      error: logs.sanitize(message)
     }
   }
 }
