@@ -15,11 +15,7 @@ async function getExtraPathDirs(): Promise<string[]> {
     path.join(home, '.cargo', 'bin')
   ]
 
-  if (process.platform === 'win32') {
-    if (process.env.LOCALAPPDATA) {
-      dirs.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin'))
-    }
-  } else {
+  if (process.platform !== 'win32') {
     dirs.push('/opt/homebrew/bin', '/usr/local/bin')
   }
 

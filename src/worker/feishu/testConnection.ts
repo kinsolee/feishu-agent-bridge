@@ -53,13 +53,15 @@ export async function testFeishuConnection(params: {
   domain: FeishuDomain
   appId: string
   appSecret: string
+  logger?: Lark.Logger
 }): Promise<TestConnectionResult> {
   try {
     const client = new Lark.Client({
       appId: params.appId,
       appSecret: params.appSecret,
       domain: resolveLarkDomain(params.domain),
-      loggerLevel: Lark.LoggerLevel.error
+      loggerLevel: Lark.LoggerLevel.error,
+      ...(params.logger ? { logger: params.logger } : {})
     })
 
     const res = (await client.request({
