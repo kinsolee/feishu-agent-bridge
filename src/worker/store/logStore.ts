@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import type { OrcaWorkerApi } from 'orca/worker'
 import type { LogEntry, LogLevel } from '../../shared/types'
 
 const MAX_LOGS = 300
@@ -7,10 +6,10 @@ const MAX_LOGS = 300
 export class LogStore {
   private entries: LogEntry[] = []
   private sensitiveValues = new Set<string>()
-  private readonly orca: OrcaWorkerApi
+  private readonly sink: (line: string) => void
 
-  constructor(orca: OrcaWorkerApi) {
-    this.orca = orca
+  constructor(sink: (line: string) => void = (line) => console.error(line)) {
+    this.sink = sink
   }
 
   registerSecret(secret: string | null | undefined): void {
@@ -49,12 +48,7 @@ export class LogStore {
     }
 
     const prefix = botId ? `[${level.toUpperCase()}][${scope}][${botId.slice(0, 8)}]` : `[${level.toUpperCase()}][${scope}]`
-    this.orca.log(`${prefix} ${cleanMsg}`)
-    try {
-      this.orca.panels.post('bridge.log', { entry })
-    } catch {
-      // Ignore panel post errors if no panels are open
-    }
+    this.sink(`${new Date(entry.timestamp).toISOString()} ${prefix} ${cleanMsg}`)
     return entry
   }
 

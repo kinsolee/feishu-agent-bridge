@@ -113,13 +113,6 @@ export interface BotRuntimeStatus {
   activeTasks: number
 }
 
-export interface BotView {
-  config: BotConfig
-  secrets: BotSecretMask
-  runtime: BotRuntimeStatus
-  stats: BotStats
-}
-
 export interface BotCreateInput {
   name: string
   description?: string
@@ -245,16 +238,6 @@ export interface AgentCapabilities {
   limitationNote?: string
 }
 
-export interface AgentInfo {
-  id: string
-  displayName: string
-  available: boolean
-  version?: string
-  binaryPath?: string
-  reason?: string
-  capabilities: AgentCapabilities
-}
-
 export interface SessionTurn {
   role: 'user' | 'assistant'
   /** Truncated / summarized preview or full turn text used in context. */
@@ -270,31 +253,12 @@ export interface SessionRecord {
   threadId?: string
   senderOpenId?: string
   paused?: boolean
-  /** Whether this Orca session has already received the bot role/context block. */
+  /** Whether this session has already received the bot role/context block. */
   contextSynced?: boolean
   agentIdOverride?: string
   modelOverride?: string
-  /** Linked Orca session UUID so Feishu turns appear live inside Orca's workspace UI. */
-  orcaSessionId?: string
-  orcaHandle?: string
-  orcaSurface?: 'chat' | 'terminal'
   turns: SessionTurn[]
   updatedAt: number
-}
-
-export interface TaskHistoryItem {
-  id: string
-  botId: string
-  sessionKey: string
-  chatType: FeishuChatType
-  threadId?: string
-  agentId: string
-  status: 'running' | 'pending_confirm' | 'success' | 'error' | 'cancelled'
-  durationMs: number
-  createdAt: number
-  errorSummary?: string
-  /** Short safe summary (e.g. char length / command), never raw secret. */
-  promptPreview: string
 }
 
 export type LogLevel = 'info' | 'warn' | 'error'
@@ -306,75 +270,6 @@ export interface LogEntry {
   botId?: string
   scope: string
   message: string
-}
-
-export interface HostCapabilitiesReport {
-  apiMajor: number
-  apiMinor: number
-  hasStorage: boolean
-  hasSecrets: boolean
-  hasNotifications: boolean
-  hasWorkspaceRead: boolean
-  hasStatusBar: boolean
-  secretsProtection: 'os-keyring' | 'unavailable' | 'unknown'
-}
-
-export interface OrcaEnvironmentOption {
-  /** 'local' or remote Orca environment name/id accepted by `orca ... --environment`. */
-  id: string
-  /** Human-readable display name (e.g. 'local' or 'evan'). */
-  name: string
-  kind: 'local' | 'ssh' | 'remote'
-  connected: boolean
-}
-
-export interface WorkspaceOption {
-  /** Exact Orca workspace id: `<repo-id>::<path>` for worktrees, `folder:<uuid>` for folder workspaces. */
-  id: string
-  /** Orca execution environment this workspace belongs to ('local' or remote env name/id). */
-  environment?: string
-  /** Selector accepted by `orca ... --worktree` (e.g. `id:<repo-id>::<path>` / `folder:<uuid>`). */
-  selector?: string
-  name: string
-  project?: string | null
-  /** Orca Bot name when this workspace is a Bot Home (e.g. 'iServer'). */
-  bot?: string | null
-  path: string
-  branch: string | null
-  kind?: 'worktree' | 'folder'
-  hostId?: string | null
-  /** Agent the workspace was created with, or the first agent currently open in it. */
-  defaultAgentId?: string
-  isActive?: boolean
-}
-
-export interface OrcaAgentStatusChangedEvent {
-  workspaceId: string | null
-  workspaceListId?: string
-  paneKey: string
-  terminalId?: string
-  title?: string
-  state: 'working' | 'blocked' | 'waiting' | 'done'
-  receivedAt: number
-  mainAgent?: {
-    state: 'working' | 'blocked' | 'waiting' | 'done'
-    outcome?: 'success' | 'failure' | 'cancellation' | 'superseded' | 'interruption' | 'unconfirmed'
-    stateStartedAt: number
-  }
-  sessionId?: string
-}
-
-export interface BridgeSnapshot {
-  bots: BotView[]
-  agents: AgentInfo[]
-  capabilities: HostCapabilitiesReport
-  environments: OrcaEnvironmentOption[]
-  defaultWorkspaceId: string
-  defaultCwd: string
-  workspaces: WorkspaceOption[]
-  recentTasks: TaskHistoryItem[]
-  sessions: SessionRecord[]
-  logs: LogEntry[]
 }
 
 export const DEFAULT_TASK_TIMEOUT_SEC = 600

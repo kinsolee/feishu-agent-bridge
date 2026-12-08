@@ -11,3 +11,4 @@ node_modules/
 *.jsonl
 *.feishu-bridge
 .npmrc
+dist/

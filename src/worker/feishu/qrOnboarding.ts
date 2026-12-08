@@ -34,11 +34,11 @@ export class QrOnboardingManager {
       const regPromise = Lark.registerApp({
         domain: accountDomain,
         larkDomain: 'accounts.larksuite.com',
-        source: 'orca-feishu-agent-bridge',
+        source: 'feishu-agent-bridge',
         signal: controller.signal,
         appPreset: {
-          name: input.botName?.trim() || 'Orca Agent ({user})',
-          desc: 'Connect Feishu / Lark messages to local Orca Coding Agents'
+          name: input.botName?.trim() || 'MausBot Bridge ({user})',
+          desc: 'Connect Feishu / Lark messages to MausBot'
         },
         addons: {
           scopes: {
