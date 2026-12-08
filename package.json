@@ -3,12 +3,10 @@
   "version": "0.3.5",
   "private": true,
   "type": "module",
-  "description": "Connect Feishu / Lark bots to Orca coding agents via WebSocket long connection.",
+  "description": "Bridge Feishu / Lark bots to MausBot over the WebSocket long connection.",
   "scripts": {
-    "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/test.mjs",
-    "validate": "orca plugin validate ."
+    "test": "node scripts/test.mjs"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",

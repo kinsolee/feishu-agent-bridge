@@ -2,6 +2,8 @@
 
 # Feishu Agent Bridge（飞书智能体桥接）
 
+> **本分支正在改造为接入 MausBot 的独立服务，Orca 插件（面板、`orca plugin` 安装与构建）已移除。** 下文的 Orca 安装和使用说明已经过时，新的配置与启动说明会在后续改造中替换本页。
+
 将 **飞书（Feishu）/ Lark** 机器人通过官方 `WSClient` 长连接接入本机 **Orca Coding Agent**（`Claude Code`、`Codex CLI`、`Pi`、`Gemini CLI`），无需公网服务器或内网穿透。
 
 ## 安装
