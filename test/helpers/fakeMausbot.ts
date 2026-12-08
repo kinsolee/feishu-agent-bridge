@@ -6,6 +6,8 @@ export interface FakeReply {
   exit: number
   stdout?: unknown
   stderr?: string
+  /** Milliseconds the fake CLI waits before answering. */
+  delayMs?: number
 }
 
 /** verb → replies used in order; the last one repeats. */
@@ -49,6 +51,7 @@ const n = counters[verb] || 0
 counters[verb] = n + 1
 fs.writeFileSync(${JSON.stringify(counterFile)}, JSON.stringify(counters))
 const reply = replies[Math.min(n, replies.length - 1)]
+if (reply.delayMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, reply.delayMs)
 if (reply.stdout !== undefined) process.stdout.write(typeof reply.stdout === 'string' ? reply.stdout : JSON.stringify(reply.stdout, null, 2) + '\\n')
 if (reply.stderr) process.stderr.write(reply.stderr + '\\n')
 process.exit(reply.exit)

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, it } from 'node:test'
 import * as Lark from '@larksuiteoapi/node-sdk'
 import { BridgeService, type AgentResponder } from '../src/worker/bridge.ts'
+import type { BridgeConfig } from '../src/worker/config.ts'
 import {
   FeishuConnection,
   type CardActionPayload,
@@ -55,6 +58,28 @@ function connection(overrides: Partial<FeishuConnectionOptions> = {}) {
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 20))
+
+function testConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig {
+  return {
+    bot: '',
+    allowedOpenIds: [KINSO],
+    openmausbotPath: 'openmausbot',
+    waitTimeout: '30m',
+    stateFile: path.join(os.tmpdir(), `fb-unused-${process.pid}`, 'threads.json'),
+    domain: 'feishu',
+    ...overrides
+  }
+}
+
+const echoAgent: AgentResponder = {
+  name: 'echo',
+  async respond({ text }) {
+    return `收到：${text}`
+  }
+}
+
+/** Settings plus a stand-in agent, so these tests need no config file and no openmausbot. */
+const offline = { config: testConfig(), agent: echoAgent }
 
 describe('FeishuConnection lifecycle', () => {
   it('refuses a second start() while running or starting', async () => {
@@ -378,11 +403,11 @@ describe('BridgeService', () => {
     assert.equal(agent.calls[0]!.signal.aborted, false)
 
     const stopped = await service.handleCardAction(client, { action: 'stop', sessionKey, operatorOpenId: KINSO })
-    assert.deepEqual(stopped, { toast: { type: 'success', content: '已停止' } })
+    assert.deepEqual(stopped, { toast: { type: 'success', content: '已停止等待回复' } })
     await run
     const patch = sent.find((s) => s.kind === 'patch')
     assert.ok(patch)
-    assert.match(patch.content, /已停止。/)
+    assert.match(patch.content, /已停止等待回复。MausBot 里的任务可能还在继续/)
     assert.equal(service.activeTasks, 0)
 
     const late = await service.handleCardAction(client, { action: 'stop', sessionKey, operatorOpenId: KINSO })
@@ -418,6 +443,47 @@ describe('BridgeService', () => {
     assert.deepEqual(agent.calls.map((c) => c.text), ['这次执行'])
   })
 
+  it('queues a follow-up that arrives before the first reply card opened the thread (review replay)', async () => {
+    const { logs } = captureLogs()
+    const { client, sent } = createFakeClient()
+    const requests: { text: string; topic?: string }[] = []
+    let releaseEnrich!: () => void
+    const firstEnrich = new Promise<void>((resolve) => (releaseEnrich = resolve))
+    const service = new BridgeService({
+      logs,
+      allowedOpenIds: [KINSO],
+      botKey: APP_ID,
+      agent: {
+        name: '测试智能体',
+        async respond({ text, topic }) {
+          requests.push({ text, ...(topic ? { topic } : {}) })
+          return `答复：${text}`
+        }
+      },
+      enrich: (async ({ msg }: { msg: ParsedFeishuMessage }) => {
+        if (msg.messageId === 'om_1') await firstEnrich
+        return { promptText: msg.cleanText, downloadedImages: [], downloadedFiles: [], warnings: [] }
+      }) as unknown as NonNullable<ConstructorParameters<typeof BridgeService>[0]['enrich']>
+    })
+    const first = service.handleMessage(client, parsed({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true }))
+    await settle()
+    assert.equal(sent.length, 0, 'no reply card yet')
+    // Feishu already put the follow-up in a thread rooted at om_1; no @mention.
+    const second = service.handleMessage(
+      client,
+      parsed({ messageId: 'om_2', senderOpenId: KINSO, text: '再补一句', rootId: 'om_1', threadId: 'omt_om_1' })
+    )
+    await settle()
+    assert.deepEqual(requests, [], 'the follow-up waits for the first message')
+    releaseEnrich()
+    await Promise.all([first, second])
+    assert.deepEqual(requests, [
+      { text: '第一句', topic: 'omt_om_1' },
+      { text: '再补一句', topic: 'omt_om_1' }
+    ])
+    assert.ok(sent.some((m) => m.messageId === 'om_2' && m.content.includes('已排队')), 'told it is queued')
+  })
+
   it('accepts follow-up buttons only from allowlisted operators', async () => {
     const { service, client, sent, agent } = bridge()
     const base = { action: 'followup' as const, prompt: '继续', chatId: 'oc_1', chatType: 'group' as const, openMessageId: 'om_card' }
@@ -434,11 +500,7 @@ describe('BridgeService', () => {
 })
 
 describe('startBridge (offline smoke)', () => {
-  const env = {
-    FEISHU_APP_ID: APP_ID,
-    FEISHU_APP_SECRET: FAKE_SECRET,
-    FEISHU_BRIDGE_ALLOWED_OPEN_IDS: ` ${KINSO} , `
-  }
+  const env = { FEISHU_APP_ID: APP_ID, FEISHU_APP_SECRET: FAKE_SECRET }
 
   it('starts, receives a message over the long connection and replies in the topic', async () => {
     const { logs, lines } = captureLogs()
@@ -450,6 +512,7 @@ describe('startBridge (offline smoke)', () => {
       throw new Error(`unexpected ${call.method} ${call.url}`)
     })
     const running = await startBridge(env, {
+      ...offline,
       logs,
       probe: async (args) => {
         assert.equal(args.appSecret, FAKE_SECRET)
@@ -475,7 +538,7 @@ describe('startBridge (offline smoke)', () => {
     await settle()
     assert.equal(calls.filter((c) => c.url.includes('/reply')).length, 1)
 
-    running.stop()
+    await running.stop()
     assert.equal(ws.sockets[0]!.closed, true)
     assert.ok(!lines.join('\n').includes(FAKE_SECRET))
   })
@@ -484,6 +547,7 @@ describe('startBridge (offline smoke)', () => {
     const { logs } = captureLogs()
     await assert.rejects(
       startBridge(env, {
+        ...offline,
         logs,
         probe: async () => ({ ok: false, error: `invalid app_secret=${FAKE_SECRET}` }),
         createConnection: () => assert.fail('must not connect')
@@ -494,7 +558,7 @@ describe('startBridge (offline smoke)', () => {
         return true
       }
     )
-    await assert.rejects(startBridge({}, { logs }), /Missing FEISHU_APP_ID and FEISHU_APP_SECRET/)
+    await assert.rejects(startBridge({}, { ...offline, logs }), /Missing environment variable\(s\): FEISHU_APP_ID, FEISHU_APP_SECRET/)
   })
 
   it('builds the Node entry and exits 1 with a clear message when credentials are missing', () => {
@@ -503,7 +567,7 @@ describe('startBridge (offline smoke)', () => {
     const env = { PATH: process.env.PATH ?? '' }
     const run = spawnSync(process.execPath, ['dist/feishu-bridge.mjs'], { cwd: process.cwd(), encoding: 'utf8', env, timeout: 10_000 })
     assert.equal(run.status, 1, run.stderr)
-    assert.match(run.stderr, /Missing FEISHU_APP_ID and FEISHU_APP_SECRET in the environment/)
+    assert.match(run.stderr, /Missing environment variable\(s\): FEISHU_APP_ID, FEISHU_APP_SECRET/)
   })
 })
 
@@ -534,7 +598,7 @@ function captureIo() {
 }
 
 describe('startup readiness and terminal errors', () => {
-  const env = { FEISHU_APP_ID: APP_ID, FEISHU_APP_SECRET: FAKE_SECRET, FEISHU_BRIDGE_ALLOWED_OPEN_IDS: KINSO }
+  const env = { FEISHU_APP_ID: APP_ID, FEISHU_APP_SECRET: FAKE_SECRET }
   const probe = async () => ({ ok: true, botOpenId: BOT_OPEN_ID })
 
   it('a 514 from the handshake rejects start() and leaves the connection closed', async () => {
@@ -551,6 +615,7 @@ describe('startup readiness and terminal errors', () => {
     const ws = rejectedWsFactory()
     const { io, codes, errors } = captureIo()
     await runService(env, {
+      ...offline,
       logs,
       probe,
       createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws.factory })
@@ -568,6 +633,7 @@ describe('startup readiness and terminal errors', () => {
     const ws = createFakeWsFactory({ afterStart: (p) => (ready = () => p.onReady?.()) })
     let settled = false
     const starting = startBridge(env, {
+      ...offline,
       logs,
       probe,
       createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws.factory })
@@ -579,7 +645,7 @@ describe('startup readiness and terminal errors', () => {
     ready!()
     const running = await starting
     assert.match(lines.join('\n'), /Started for bot ou_bot_1/)
-    running.stop()
+    await running.stop()
   })
 
   it('exits 1 when the connection ends for good after startup, and 0 on SIGTERM', async () => {
@@ -592,6 +658,7 @@ describe('startup readiness and terminal errors', () => {
     })
     const first = captureIo()
     await runService(env, {
+      ...offline,
       logs: captureLogs().logs,
       probe,
       createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws.factory })
@@ -607,11 +674,13 @@ describe('startup readiness and terminal errors', () => {
     const second = captureIo()
     const ws2 = createFakeWsFactory()
     await runService(env, {
+      ...offline,
       logs: captureLogs().logs,
       probe,
       createConnection: (opts) => new FeishuConnection({ ...opts, createWsClient: ws2.factory })
     }, second.io)
     second.signals.SIGTERM!()
+    await eventually(() => second.codes.length > 0, 'stop exit')
     assert.deepEqual(second.codes, [0])
     assert.equal(ws2.sockets[0]!.closed, true)
   })
@@ -622,6 +691,7 @@ describe('startup readiness and terminal errors', () => {
     const ws = createFakeWsFactory({ afterStart: () => (connecting = true) })
     const { io, codes, errors, signals } = captureIo()
     const run = runService(env, {
+      ...offline,
       logs,
       probe,
       createConnection: (opts) => {
@@ -648,6 +718,7 @@ describe('startup readiness and terminal errors', () => {
     const probeAnswer = new Promise<void>((r) => (answer = r))
     const { io, codes, errors, signals } = captureIo()
     const run = runService(env, {
+      ...offline,
       logs: captureLogs().logs,
       probe: async () => {
         probing()

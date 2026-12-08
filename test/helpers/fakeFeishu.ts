@@ -28,12 +28,18 @@ export function textMessage(params: {
   chatId?: string
   chatType?: 'p2p' | 'group'
   mentionBot?: boolean
+  /** Root message of the reply chain (quote replies have one without a thread). */
+  rootId?: string
+  /** Feishu thread (topic) the message was sent in. */
+  threadId?: string
 }): unknown {
   const chatType = params.chatType ?? 'group'
   return envelope('im.message.receive_v1', {
     sender: { sender_type: 'user', sender_id: { open_id: params.senderOpenId } },
     message: {
       message_id: params.messageId,
+      ...(params.rootId ? { root_id: params.rootId, parent_id: params.rootId } : {}),
+      ...(params.threadId ? { thread_id: params.threadId } : {}),
       chat_id: params.chatId ?? 'oc_1',
       chat_type: chatType,
       message_type: 'text',
@@ -117,7 +123,12 @@ export function createFakeClient() {
               content: req.data.content,
               ...(req.data.reply_in_thread ? { replyInThread: true } : {})
             })
-            return { data: { message_id: `om_out_${++next}` } }
+            return {
+              data: {
+                message_id: `om_out_${++next}`,
+                ...(req.data.reply_in_thread ? { thread_id: `omt_${req.path.message_id}` } : {})
+              }
+            }
           },
           async create(req: { data: { msg_type: string; content: string } }) {
             sent.push({ kind: 'create', msgType: req.data.msg_type, content: req.data.content })
