@@ -1,20 +1,25 @@
 import * as esbuild from 'esbuild'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
 // Node's --experimental-strip-types resolves ESM specifiers literally, while
-// the source uses extensionless imports for the Orca esbuild bundle. Bundle
-// the test entry with esbuild first so both toolchains agree on resolution.
+// the source uses extensionless imports for the esbuild bundle. Bundle each
+// test entry with esbuild first so both toolchains agree on resolution.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const outDir = path.join(root, 'node_modules', '.cache', 'fab-tests')
-const outfile = path.join(outDir, 'bridge.test.mjs')
+const entries = (await readdir(path.join(root, 'test')))
+  .filter((name) => name.endsWith('.test.ts'))
+  .sort()
+  .map((name) => path.join(root, 'test', name))
 
+await rm(outDir, { recursive: true, force: true })
 await mkdir(outDir, { recursive: true })
 await esbuild.build({
-  entryPoints: [path.join(root, 'test/bridge.test.ts')],
-  outfile,
+  entryPoints: entries,
+  outdir: outDir,
+  outExtension: { '.js': '.mjs' },
   bundle: true,
   platform: 'node',
   format: 'esm',
@@ -24,7 +29,8 @@ await esbuild.build({
   external: ['@larksuiteoapi/node-sdk', 'cross-spawn', 'which']
 })
 
-const result = spawnSync(process.execPath, ['--test', outfile], {
+const outfiles = entries.map((entry) => path.join(outDir, `${path.basename(entry, '.ts')}.mjs`))
+const result = spawnSync(process.execPath, ['--test', ...outfiles], {
   cwd: root,
   stdio: 'inherit',
   env: process.env
