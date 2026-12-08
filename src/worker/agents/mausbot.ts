@@ -6,7 +6,7 @@ export interface ExecResult {
   stderr: string
 }
 
-export type MausBotExec = (args: string[], stdinText?: string) => Promise<ExecResult>
+export type MausBotExec = (args: string[], stdinText?: string, signal?: AbortSignal) => Promise<ExecResult>
 
 /** Exit codes documented by `openmausbot help run` (wait shares them). */
 export const MAUSBOT_EXIT = {
@@ -84,9 +84,12 @@ interface RawMessage {
 }
 
 export function cliExec(binaryPath: string, timeoutMs = 45 * 60_000): MausBotExec {
-  return async (args, stdinText) => {
+  return async (args, stdinText, signal) => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const onAbort = () => controller.abort()
+    if (signal?.aborted) controller.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
     try {
       const res = await spawnCli({
         binaryPath,
@@ -99,6 +102,7 @@ export function cliExec(binaryPath: string, timeoutMs = 45 * 60_000): MausBotExe
       throw describeStartError(binaryPath, err)
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
     }
   }
 }
@@ -171,11 +175,12 @@ export class MausBotClient {
   private async run(
     stage: 'send' | 'wait' | 'messages',
     args: string[],
-    stdinText?: string,
-    threadId?: string
+    stdinText: string | undefined,
+    threadId: string | undefined,
+    signal: AbortSignal | undefined
   ): Promise<{ res: ExecResult } | { failed: ReplyOutcome }> {
     try {
-      return { res: await this.exec(args, stdinText) }
+      return { res: await this.exec(args, stdinText, signal) }
     } catch (err) {
       const start = err instanceof MausBotStartError ? err : describeStartError('openmausbot', err)
       return {
@@ -207,6 +212,8 @@ export class MausBotClient {
     threadId?: string
     sendId: string
     onThread?: (threadId: string) => void | Promise<void>
+    /** Aborting it kills the running CLI process. */
+    signal?: AbortSignal
   }): Promise<ReplyOutcome> {
     const sendArgs = [
       'send',
@@ -219,7 +226,7 @@ export class MausBotClient {
       '--json',
       '--quiet'
     ]
-    const sendRun = await this.run('send', sendArgs, params.text, params.threadId)
+    const sendRun = await this.run('send', sendArgs, params.text, params.threadId, params.signal)
     if ('failed' in sendRun) return sendRun.failed
     const sent = sendRun.res
     const sentDoc = parseJsonDocument(sent.stdout)
@@ -250,7 +257,7 @@ export class MausBotClient {
       '--json',
       '--quiet'
     ]
-    const waitRun = await this.run('wait', waitArgs, undefined, threadId)
+    const waitRun = await this.run('wait', waitArgs, undefined, threadId, params.signal)
     if ('failed' in waitRun) return waitRun.failed
     const waited = waitRun.res
     if (waited.exitCode === MAUSBOT_EXIT.needsInput) return { kind: 'needs-approval', threadId }
@@ -262,7 +269,7 @@ export class MausBotClient {
     let replies = pickBotReplies(waitDoc?.messages, since, botId)
     if (replies.length > 0) return { kind: 'replied', threadId, replies }
 
-    const listRun = await this.run('messages', ['messages', '--thread', threadId, '--limit', '50', '--json', '--quiet'], undefined, threadId)
+    const listRun = await this.run('messages', ['messages', '--thread', threadId, '--limit', '50', '--json', '--quiet'], undefined, threadId, params.signal)
     if ('failed' in listRun) return listRun.failed
     const listed = listRun.res
     if (listed.exitCode !== MAUSBOT_EXIT.done) {
