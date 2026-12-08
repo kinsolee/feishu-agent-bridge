@@ -8,7 +8,7 @@
 2. 服务先在原消息下的话题里发一张「处理中」卡片，同时把消息发给 MausBot 的一个**新对话**（`openmausbot send <bot> - --task new`），等它处理完（`openmausbot wait`）后，把回复**更新到这张卡片上**。
 3. 之后在**同一个飞书话题**里回复，会接着同一个 MausBot 对话（`--task <对话 ID>`）。话题以飞书返回的话题号（`thread_id`）为准；话题号和对话的对应关系存在本地文件里，服务重启后照样接得上。
    - 不在话题里的消息算新的开头：普通群里的引用回复（没有话题）、私聊里话题外的新消息，都会另开一个对话，群里仍需 @机器人。
-   - 同一个话题里上一条还没处理完（包括新对话还在建立）时，新消息会排队，回一句「已排队」，等上一条结束后按顺序接着发给同一个对话，不会丢，也不会另开对话。
+   - 同一个话题里上一条还没处理完（包括新对话还在建立）时，新消息会排队，回一句「已排队」，等上一条结束后按顺序接着发给同一个对话，不会另开对话。队列只存在当前进程里，不写盘：服务正常停止（SIGTERM/SIGINT，包括重启）时，还没发出的每条排队消息会在原话题收到「桥正在停止（重启），这条没有送到 MausBot，请稍后重发」，需要发送者重发；进程被强杀或崩溃时来不及提示，排队消息会直接丢失。
    - 话题和对话的对应没能写进状态文件（比如 `stateFile` 所在目录不能写入）时，卡片会报错并写明对话 ID；在存好之前，这个话题里的新消息不会发给 MausBot，也不会另开对话。修好目录权限后在话题里再发一条即可接上。
 4. MausBot 需要有人批准时，服务回复「请到 MausBot 里批准」，**不会替任何人批准**；批准后回到话题里接着说即可。
 5. 命令行出错（没登录、bot 名不对、找不到 `openmausbot`）时，卡片上会写明是哪一步、退出码和排查方向。日志只记命令阶段、退出码和错误类别，不记命令输出和消息内容。
@@ -96,7 +96,8 @@ examples/start-with-op.sh
 1. 复制到 `~/Library/LaunchAgents/local.feishu-bridge.plist`，把 `__REPO_DIR__`、`__HOME__`、`__OP_ENVIRONMENT_ID__` 换成实际值，按需调整 `PATH`（要能找到 `node`、`op`、`openmausbot`）。
 2. 后台进程没法让 1Password 应用弹窗解锁，需要一个只能读 `feishu-bridge` Environment 的服务账号：把它的令牌存进 `~/.feishu-bridge/op-token` 并 `chmod 600`。令牌不要写进 plist 或仓库。
 3. 用 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.feishu-bridge.plist` 加载（**会立即启动**）；日志在 `~/Library/Logs/feishu-bridge.log`。
-4. 停用并卸载：`launchctl bootout gui/$(id -u)/local.feishu-bridge`。
+4. 停止当前会话里的服务：`launchctl bootout gui/$(id -u)/local.feishu-bridge`。这只卸下当前登录会话里的服务，plist 还在 `~/Library/LaunchAgents/`，下次登录会再启动。
+5. 彻底卸载：先做第 4 步，再把 `~/Library/LaunchAgents/local.feishu-bridge.plist` 移走或删掉（例如 `rm ~/Library/LaunchAgents/local.feishu-bridge.plist`），之后登录不会再启动。
 
 ## 开发
 
