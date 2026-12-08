@@ -353,7 +353,7 @@ async function withFeishuRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promis
 export async function sendTextReply(
   client: Lark.Client,
   params: { chatId: string; replyToMessageId?: string; replyInThread?: boolean; text: string }
-): Promise<string | undefined> {
+): Promise<SentMessageRef> {
   const content = JSON.stringify({ text: params.text })
   if (params.replyToMessageId) {
     const res = await withFeishuRetry(() =>
@@ -366,7 +366,10 @@ export async function sendTextReply(
         }
       })
     )
-    return res?.data?.message_id
+    return {
+      ...(res?.data?.message_id ? { messageId: res.data.message_id } : {}),
+      ...(res?.data?.thread_id ? { threadId: res.data.thread_id } : {})
+    }
   }
   const res = await withFeishuRetry(() =>
     client.im.v1.message.create({
@@ -374,7 +377,7 @@ export async function sendTextReply(
       data: { receive_id: params.chatId, msg_type: 'text', content }
     })
   )
-  return res?.data?.message_id
+  return res?.data?.message_id ? { messageId: res.data.message_id } : {}
 }
 
 export interface SentMessageRef {
@@ -513,12 +516,14 @@ export async function sendPlainTextBubbleReply(
     ? `🎙️ 语音识别：「${params.voiceTranscript}」\n\n${plain}`
     : plain
 
-  let lastMsgId = await sendTextReply(client, {
-    chatId: params.chatId,
-    replyToMessageId: params.replyToMessageId,
-    replyInThread: params.replyInThread,
-    text: truncateCardText(fullText || '…')
-  })
+  let lastMsgId = (
+    await sendTextReply(client, {
+      chatId: params.chatId,
+      replyToMessageId: params.replyToMessageId,
+      replyInThread: params.replyInThread,
+      text: truncateCardText(fullText || '…')
+    })
+  ).messageId
 
   // Return the truly latest message id: Feishu only accepts quick-reply
   // bubbles on the newest bot message, so a trailing image must win.

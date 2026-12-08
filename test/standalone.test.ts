@@ -37,11 +37,14 @@ interface FixtureOptions {
   replyCard?: 'hold' | 'fail'
   /** Updating a card fails with HTTP 502. */
   failCardUpdates?: boolean
+  /** Plain (text and post) replies fail with HTTP 502; read on every call, so a test can switch it off. */
+  failPlainReplies?: boolean
   threadMapOptions?: ThreadMapOptions
 }
 
 const isCard = (call: { data?: unknown }) => (call.data as { msg_type?: string } | undefined)?.msg_type === 'interactive'
 const isText = (call: { data?: unknown }) => (call.data as { msg_type?: string } | undefined)?.msg_type === 'text'
+const isPlain = (call: { data?: unknown }) => isText(call) || (call.data as { msg_type?: string } | undefined)?.msg_type === 'post'
 
 /** Fake Feishu socket, fake REST and a fake openmausbot executable, plus the deps to start the real service on them. */
 async function fixture(
@@ -72,6 +75,7 @@ async function fixture(
       if (options.holdQueuedNotice && JSON.stringify(call.data).includes('已排队')) return queuedNoticeHeld.then(() => answer)
       if (isCard(call) && options.replyCard === 'hold') return new Promise(() => {})
       if (isCard(call) && options.replyCard === 'fail') throw new Error('Request failed with status code 502')
+      if (isPlain(call) && options.failPlainReplies) throw new Error('Request failed with status code 502')
       return answer
     }
     if (call.method === 'patch') {
@@ -472,7 +476,7 @@ describe('standalone service: Feishu → MausBot', () => {
       const started = Date.now()
       await h.running.service.shutdown(3000)
       assert.ok(Date.now() - started < 3000, 'answered before the time limit')
-      const hint = h.replies().find((c) => c.url.includes('/om_1/reply') && isText(c))
+      const hint = h.replies().find((c) => c.url.includes('/om_1/reply') && isText(c) && JSON.stringify(c.data).includes('请稍后重发'))
       assert.ok(hint, 'a text reply to the original message carries the hint')
       assert.equal((hint!.data as { reply_in_thread?: boolean }).reply_in_thread, true, 'in the original topic')
       assert.match(JSON.stringify(hint!.data), /请稍后重发/)
@@ -512,6 +516,92 @@ describe('standalone service: Feishu → MausBot', () => {
     assert.ok(exitedAt - started <= 10_300, `exited ${exitedAt - started}ms after the stop signal`)
     assert.match(f.lines.join('\n'), /still being written when the stop time limit ran out/)
     assert.deepEqual(await sendTasks(f.fake), [], 'nothing reached MausBot')
+  })
+
+  it('when the first card fails with HTTP 502, a text reply opens the topic, its id goes into the recovery record, and the next @ continues it', async () => {
+    const script: FakeScript = {
+      send: [
+        { exit: 0, stdout: sentDoc('th-1', T0), delayMs: 800 },
+        { exit: 0, stdout: sentDoc('th-1', T0 + 100) }
+      ],
+      wait: [
+        { exit: 0, stdout: waitDoc('th-1', [botText('m1', T0 + 5, '第一次回复')]) },
+        { exit: 0, stdout: waitDoc('th-1', [botText('m2', T0 + 105, '同话题接上了')]) }
+      ]
+    }
+    const h = await harness(script, { bot: BOT_ID }, undefined, { replyCard: 'fail' })
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(async () => Boolean((await stateFile(h.dir))?.pending?.omt_om_1), 'recovery record written under the text reply\'s topic')
+    const notice = h.replies().find((c) => c.url.includes('/om_1/reply') && isText(c))
+    assert.ok(notice, 'a text reply went to the original message')
+    assert.match(JSON.stringify(notice!.data), /结果待核对/)
+    assert.equal((notice!.data as { reply_in_thread?: boolean }).reply_in_thread, true, 'in a thread, so Feishu returns its id')
+    const textFirst = h.calls.indexOf(notice!)
+    assert.ok(textFirst > h.calls.findIndex((c) => c.url.includes('/om_1/reply') && isCard(c)), 'after the failed card')
+
+    await until(() => h.replies().some((c) => isPlain(c) && JSON.stringify(c.data).includes('第一次回复')), 'answer as a plain reply')
+    assert.equal((await storedLinks(h.dir)).omt_om_1?.mausbotThreadId, 'th-1')
+
+    // Same topic, @ again: the card fails again, but the topic is known, so it joins the conversation.
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '接着说', rootId: 'om_1', threadId: 'omt_om_1', mentionBot: true })
+    await until(() => h.replies().some((c) => isPlain(c) && JSON.stringify(c.data).includes('同话题接上了')), 'second answer')
+    assert.deepEqual(await sendTasks(h.fake), ['new', 'th-1'], 'no second conversation')
+    assert.ok(!h.replies().some((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('结果待核对')), 'no extra notice in a known topic')
+    await h.stop()
+
+    const again = await harness(
+      { send: [{ exit: 0, stdout: sentDoc('th-1', T0 + 200) }], wait: [{ exit: 0, stdout: waitDoc('th-1', [botText('m3', T0 + 205, '重启后也接上了')]) }] },
+      { bot: BOT_ID },
+      h.dir
+    )
+    await again.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '还在吗', rootId: 'om_1', threadId: 'omt_om_1', mentionBot: true })
+    await until(() => again.patches().some((p) => p.includes('重启后也接上了')), 'reply after restart')
+    assert.deepEqual(await sendTasks(again.fake), ['th-1'])
+    await again.stop()
+  })
+
+  it('when the first card and the text reply both fail, nothing goes to MausBot and saved topics are untouched', async () => {
+    const options: FixtureOptions = {}
+    const h = await harness(
+      {
+        send: [
+          { exit: 0, stdout: sentDoc('th-0', T0) },
+          { exit: 0, stdout: sentDoc('th-1', T0 + 100) }
+        ],
+        wait: [
+          { exit: 0, stdout: waitDoc('th-0', [botText('m0', T0 + 5, '早先的话题')]) },
+          { exit: 0, stdout: waitDoc('th-1', [botText('m1', T0 + 105, '重发后的回复')]) }
+        ]
+      },
+      { bot: BOT_ID },
+      undefined,
+      options
+    )
+    await h.deliver({ messageId: 'om_0', senderOpenId: KINSO, text: '早先', mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('早先的话题')), 'earlier topic answered')
+    const before = await stateFile(h.dir)
+    assert.equal(before?.links.omt_om_0 !== undefined, true)
+
+    options.replyCard = 'fail'
+    options.failPlainReplies = true
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(() => h.lines.join('\n').includes('Feishu took neither the card nor the text reply'), 'gave up before MausBot')
+    await until(() => h.lines.join('\n').includes('Could not send the not-sent notice'), 'tried the existing plain-reply fallback')
+    const toOm1 = h.replies().filter((c) => c.url.includes('/om_1/reply'))
+    assert.equal(toOm1.filter(isCard).length, 1, 'the card was tried once')
+    assert.ok(toOm1.some((c) => JSON.stringify(c.data).includes('结果待核对')), 'the text notice was tried')
+    assert.ok(toOm1.some((c) => JSON.stringify(c.data).includes('这条没有发给 MausBot')), 'then the not-sent notice')
+    assert.deepEqual(await sendTasks(h.fake), ['new'], 'no conversation was opened for a topic nobody could find again')
+    assert.deepEqual(await stateFile(h.dir), before, 'no recovery record was added or dropped')
+
+    // Once Feishu works again, a resend opens exactly one new topic and conversation.
+    options.replyCard = undefined
+    options.failPlainReplies = false
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '重发一次', mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('重发后的回复')), 'resend answered')
+    assert.deepEqual(await sendTasks(h.fake), ['new', 'new'])
+    assert.deepEqual(Object.keys(await storedLinks(h.dir)).sort(), ['omt_om_0', 'omt_om_2'])
+    await h.stop()
   })
 
   it('when the first send fails without a conversation id it keeps the recovery record and opens nothing in that topic', async () => {
