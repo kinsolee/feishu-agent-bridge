@@ -1,41 +1,24 @@
-import type { FeishuDomain, TestConnectionResult } from '../shared/types'
-import { BridgeService, echoResponder, type AgentResponder } from './bridge'
+import type { TestConnectionResult } from '../shared/types'
+import { cliExec, MausBotClient, resolveChiefOfStaff, type MausBotExec } from './agents/mausbot'
+import { createMausBotResponder } from './agents/mausbotResponder'
+import { BridgeService, type AgentResponder } from './bridge'
+import { ConfigError, defaultConfigPath, loadConfig, readCredentials, type BridgeConfig } from './config'
 import { FeishuConnection, type FeishuConnectionOptions } from './feishu/connection'
 import { createSafeLarkLogger } from './feishu/safeLogger'
 import { testFeishuConnection } from './feishu/testConnection'
+import { ThreadMap, ThreadMapError } from './session/threadMap'
 import { LogStore } from './store/logStore'
 
 export class StartupError extends Error {}
 
-export interface ServiceSettings {
-  appId: string
-  appSecret: string
-  domain: FeishuDomain
-  allowedOpenIds: string[]
-  confirmBeforeSend: boolean
-}
-
-/** Credentials and settings come only from the environment; nothing is read from disk. */
-export function readServiceSettings(env: NodeJS.ProcessEnv): ServiceSettings {
-  const appId = env.FEISHU_APP_ID?.trim() ?? ''
-  const appSecret = env.FEISHU_APP_SECRET?.trim() ?? ''
-  const missing = [!appId && 'FEISHU_APP_ID', !appSecret && 'FEISHU_APP_SECRET'].filter(Boolean)
-  if (missing.length > 0) {
-    throw new StartupError(`Missing ${missing.join(' and ')} in the environment.`)
-  }
-  const domain = env.FEISHU_DOMAIN?.trim() || 'feishu'
-  if (domain !== 'feishu' && domain !== 'lark') {
-    throw new StartupError('FEISHU_DOMAIN must be "feishu" or "lark".')
-  }
-  const allowedOpenIds = [
-    ...new Set((env.FEISHU_BRIDGE_ALLOWED_OPEN_IDS ?? '').split(',').map((v) => v.trim()).filter(Boolean))
-  ]
-  return { appId, appSecret, domain, allowedOpenIds, confirmBeforeSend: env.FEISHU_BRIDGE_CONFIRM === '1' }
-}
-
 export interface StartDeps {
   logs?: LogStore
+  /** Settings; read from the config file (FEISHU_BRIDGE_CONFIG or ~/.feishu-bridge/config.json) when absent. */
+  config?: BridgeConfig
+  /** Replaces the MausBot responder; then no thread map is opened and no bot is resolved. */
   agent?: AgentResponder
+  /** Runs openmausbot; defaults to spawning `config.openmausbotPath`. */
+  exec?: MausBotExec
   probe?: typeof testFeishuConnection
   createConnection?: (opts: FeishuConnectionOptions) => Pick<FeishuConnection, 'start' | 'stop'>
   /** Aborting it while starting closes the connection and rejects with a StartupError. */
@@ -47,21 +30,81 @@ export interface RunningBridge {
   botOpenId: string
   /** Settles with a sanitized reason if the connection ends for good after startup. */
   fatal: Promise<string>
-  stop(): void
+  /** Closes the connection, stops running replies and releases the thread map. */
+  stop(): Promise<void>
+}
+
+async function readSettings(env: NodeJS.ProcessEnv, deps: StartDeps) {
+  try {
+    const credentials = readCredentials(env)
+    const config = deps.config ?? (await loadConfig(defaultConfigPath(env)))
+    return { credentials, config }
+  } catch (err) {
+    if (err instanceof ConfigError) throw new StartupError(err.message)
+    throw err
+  }
+}
+
+async function openMausBot(config: BridgeConfig, deps: StartDeps, logs: LogStore) {
+  const threads = new ThreadMap(config.stateFile)
+  try {
+    await threads.load()
+  } catch (err) {
+    if (err instanceof ThreadMapError) throw new StartupError(err.message)
+    throw err
+  }
+  try {
+    const exec = deps.exec ?? cliExec(config.openmausbotPath)
+    let bot = config.bot
+    let name = config.bot
+    if (!bot) {
+      const chief = await resolveChiefOfStaff(exec).catch((err: unknown) => {
+        throw new StartupError(logs.sanitize(err instanceof Error ? err.message : String(err)))
+      })
+      bot = chief.id
+      name = chief.name
+    }
+    const client = new MausBotClient({ exec, bot, waitTimeout: config.waitTimeout })
+    logs.info('bridge', `Replies come from MausBot bot "${name}"; ${threads.size} known topic(s).`)
+    return { threads, agent: createMausBotResponder({ client, threads, logs, name: `MausBot · ${name}` }) }
+  } catch (err) {
+    await threads.close()
+    throw err
+  }
 }
 
 export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}): Promise<RunningBridge> {
   const logs = deps.logs ?? new LogStore()
-  const settings = readServiceSettings(env)
-  logs.registerSecret(settings.appSecret)
+  const { credentials, config } = await readSettings(env, deps)
+  logs.registerSecret(credentials.appSecret)
 
+  const mausbot = deps.agent ? undefined : await openMausBot(config, deps, logs)
+  const agent = deps.agent ?? mausbot!.agent
+  const threads = mausbot?.threads
+  try {
+    return await connect(env, deps, logs, credentials, config, agent, threads)
+  } catch (err) {
+    await threads?.close()
+    throw err
+  }
+}
+
+async function connect(
+  env: NodeJS.ProcessEnv,
+  deps: StartDeps,
+  logs: LogStore,
+  credentials: { appId: string; appSecret: string },
+  config: BridgeConfig,
+  agent: AgentResponder,
+  threads: ThreadMap | undefined
+): Promise<RunningBridge> {
   const probe = deps.probe ?? testFeishuConnection
   let probed: TestConnectionResult
   try {
     probed = await probe({
-      domain: settings.domain,
-      appId: settings.appId,
-      appSecret: settings.appSecret,
+      domain: config.domain,
+      appId: credentials.appId,
+      appSecret: credentials.appSecret,
       logger: createSafeLarkLogger(logs)
     })
   } catch (err) {
@@ -74,22 +117,23 @@ export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}):
   }
   if (deps.signal?.aborted) throw new StartupError('Stopped before connecting to Feishu.')
 
-  if (settings.allowedOpenIds.length === 0) {
-    logs.warn('bridge', 'FEISHU_BRIDGE_ALLOWED_OPEN_IDS is empty: every message will be ignored.')
+  if (config.allowedOpenIds.length === 0) {
+    logs.warn('bridge', '"allowedOpenIds" in the config is empty: every message will be ignored.')
   }
   const service = new BridgeService({
     logs,
-    allowedOpenIds: settings.allowedOpenIds,
-    agent: deps.agent ?? echoResponder,
-    confirmBeforeSend: settings.confirmBeforeSend,
-    botKey: settings.appId
+    allowedOpenIds: config.allowedOpenIds,
+    agent,
+    confirmBeforeSend: env.FEISHU_BRIDGE_CONFIRM === '1',
+    botKey: credentials.appId,
+    ...(threads ? { knownTopic: (anchor: string) => threads.has(anchor) } : {})
   })
   let reportFatal!: (reason: string) => void
   const fatal = new Promise<string>((resolve) => (reportFatal = resolve))
   const connOpts: FeishuConnectionOptions = {
-    appId: settings.appId,
-    appSecret: settings.appSecret,
-    domain: settings.domain,
+    appId: credentials.appId,
+    appSecret: credentials.appSecret,
+    domain: config.domain,
     botOpenId: probed.botOpenId,
     logs,
     onMessage: service.handleMessage,
@@ -112,8 +156,17 @@ export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}):
     connection.stop()
     throw new StartupError('Stopped before startup finished.')
   }
-  logs.info('bridge', `Started for bot ${probed.botOpenId}; ${settings.allowedOpenIds.length} allowed sender(s).`)
-  return { service, botOpenId: probed.botOpenId, fatal, stop: () => connection.stop() }
+  logs.info('bridge', `Started for bot ${probed.botOpenId}; ${config.allowedOpenIds.length} allowed sender(s).`)
+  return {
+    service,
+    botOpenId: probed.botOpenId,
+    fatal,
+    stop: async () => {
+      connection.stop()
+      service.abortAll()
+      await threads?.close()
+    }
+  }
 }
 
 export interface ProcessIo {
@@ -135,8 +188,8 @@ export async function runService(env: NodeJS.ProcessEnv, deps: StartDeps, io: Pr
     if (done) return
     done = true
     io.error(line)
-    bridge?.stop()
-    io.exit(code)
+    if (!bridge) return io.exit(code)
+    void bridge.stop().finally(() => io.exit(code))
   }
   const onStop = (signal: 'SIGINT' | 'SIGTERM') => () => {
     stopping.abort()

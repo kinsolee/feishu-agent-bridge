@@ -18,6 +18,10 @@ export interface AgentRequest {
   text: string
   senderOpenId: string
   chatId: string
+  /** Root message of the Feishu topic: one topic = one agent conversation. */
+  anchor: string
+  /** Stable per inbound message, so a redelivered event is not answered twice. */
+  sendKey: string
   signal: AbortSignal
 }
 
@@ -27,13 +31,8 @@ export interface AgentResponder {
   respond(req: AgentRequest): Promise<string>
 }
 
-/** Placeholder until the MausBot adapter is wired in: echoes the message back. */
-export const echoResponder: AgentResponder = {
-  name: '回显（占位）',
-  async respond({ text }) {
-    return `（占位回复：还没接入 MausBot）收到：\n\n${text}`
-  }
-}
+/** Thrown by a responder: `message` is shown to the sender on an error card. */
+export class AgentReplyError extends Error {}
 
 export interface BridgeServiceOptions {
   logs: LogStore
@@ -45,6 +44,8 @@ export interface BridgeServiceOptions {
   /** Opaque id written into card buttons. */
   botKey?: string
   enrich?: typeof enrichIncomingMessage
+  /** True when a topic already has a conversation: group replies there need no @mention. */
+  knownTopic?: (anchor: string) => boolean
 }
 
 interface TaskContext {
@@ -53,6 +54,8 @@ interface TaskContext {
   threadId?: string
   replyToMessageId?: string
   senderOpenId: string
+  anchor: string
+  sendKey: string
   sessionKey: string
   text: string
   voiceTranscript?: string
@@ -83,13 +86,19 @@ export class BridgeService {
     return this.running.size
   }
 
+  /** Cancels every running reply (shutdown). */
+  abortAll(): void {
+    for (const task of this.running.values()) task.controller.abort()
+  }
+
   handleMessage = async (client: Lark.Client, msg: ParsedFeishuMessage): Promise<void> => {
     const { logs } = this.opts
     if (!this.allowed.has(msg.senderOpenId)) {
       logs.info('bridge', `Ignored message ${msg.messageId}: sender is not on the allowlist`)
       return
     }
-    if (msg.chatType !== 'p2p' && !msg.mentionedBot) return
+    const anchor = msg.rootId || msg.messageId
+    if (msg.chatType !== 'p2p' && !msg.mentionedBot && !this.opts.knownTopic?.(anchor)) return
 
     const enriched = await this.enrich({ client, botId: this.botKey, msg, logs })
     const text = enriched.promptText.trim()
@@ -99,7 +108,9 @@ export class BridgeService {
       ...(msg.threadId ? { threadId: msg.threadId } : {}),
       replyToMessageId: msg.messageId,
       senderOpenId: msg.senderOpenId,
-      sessionKey: `${msg.chatId}:${msg.threadId || msg.messageId}`,
+      anchor,
+      sendKey: `feishu-${msg.messageId}`,
+      sessionKey: `${msg.chatId}:${anchor}`,
       text,
       ...(enriched.voiceTranscript ? { voiceTranscript: enriched.voiceTranscript } : {})
     }
@@ -157,13 +168,16 @@ export class BridgeService {
         if (!this.allowed.has(operator)) {
           return { toast: { type: 'error', content: '你不在这个机器人的允许名单里' } }
         }
+        const anchor = payload.openMessageId || randomUUID()
         const ctx: TaskContext = {
           chatId: payload.chatId,
           chatType: payload.chatType,
           ...(payload.threadId ? { threadId: payload.threadId } : {}),
           ...(payload.openMessageId ? { replyToMessageId: payload.openMessageId } : {}),
           senderOpenId: operator,
-          sessionKey: `${payload.chatId}:${payload.threadId || payload.openMessageId || randomUUID()}`,
+          anchor,
+          sendKey: `feishu-followup-${randomUUID()}`,
+          sessionKey: `${payload.chatId}:${anchor}`,
           text: payload.prompt
         }
         void this.run(client, ctx).catch((err) => {
@@ -204,6 +218,8 @@ export class BridgeService {
           text: ctx.text,
           senderOpenId: ctx.senderOpenId,
           chatId: ctx.chatId,
+          anchor: ctx.anchor,
+          sendKey: ctx.sendKey,
           signal: controller.signal
         })
         status = controller.signal.aborted ? 'cancelled' : 'done'
@@ -212,6 +228,9 @@ export class BridgeService {
         if (controller.signal.aborted) {
           status = 'cancelled'
           body = '已停止。'
+        } else if (err instanceof AgentReplyError) {
+          status = 'error'
+          body = err.message
         } else {
           logs.error('bridge', `Agent failed for ${ctx.sessionKey}: ${String(err)}`)
           status = 'error'

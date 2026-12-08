@@ -19,6 +19,8 @@ export interface ParsedFeishuMessage {
   chatType: FeishuChatType
   /** Present when message belongs to a Feishu group topic / message thread (omt_...). */
   threadId?: string
+  /** Root message of the topic or reply chain this message belongs to. */
+  rootId?: string
   senderOpenId: string
   messageType: string
   rawText: string
@@ -270,12 +272,14 @@ export function parseFeishuMessageEvent(
     msg.chat_type === 'p2p' ? 'p2p' : threadId ? 'topic' : 'group'
   const senderOpenId = event.sender?.sender_id?.open_id ?? ''
   const createTime = msg.create_time ? Number(msg.create_time) || Date.now() : Date.now()
+  const rootId = msg.root_id?.trim()
 
   return {
     messageId: msg.message_id,
     chatId: msg.chat_id,
     chatType,
     ...(threadId ? { threadId } : {}),
+    ...(rootId ? { rootId } : {}),
     senderOpenId,
     messageType,
     rawText,

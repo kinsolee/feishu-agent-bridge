@@ -28,12 +28,15 @@ export function textMessage(params: {
   chatId?: string
   chatType?: 'p2p' | 'group'
   mentionBot?: boolean
+  /** Root message of the topic this message replies in. */
+  rootId?: string
 }): unknown {
   const chatType = params.chatType ?? 'group'
   return envelope('im.message.receive_v1', {
     sender: { sender_type: 'user', sender_id: { open_id: params.senderOpenId } },
     message: {
       message_id: params.messageId,
+      ...(params.rootId ? { root_id: params.rootId, parent_id: params.rootId } : {}),
       chat_id: params.chatId ?? 'oc_1',
       chat_type: chatType,
       message_type: 'text',
