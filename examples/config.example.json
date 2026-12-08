@@ -1,0 +1,8 @@
+{
+  "bot": "",
+  "allowedOpenIds": [],
+  "openmausbotPath": "openmausbot",
+  "waitTimeout": "30m",
+  "stateFile": "~/.feishu-bridge/threads.json",
+  "domain": "feishu"
+}
