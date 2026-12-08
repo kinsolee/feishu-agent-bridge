@@ -19,6 +19,11 @@ interface LockOwner {
   token: string
 }
 
+export interface ThreadMapOptions {
+  /** Test hook: runs after a stale lock is seen and before it is taken over. */
+  onStaleLock?: () => Promise<void>
+}
+
 export class ThreadMapError extends Error {}
 
 /** Another live bridge already owns the state file. */
@@ -65,7 +70,8 @@ function processAlive(pid: number): boolean {
  * JSON file so a restarted bridge keeps replying into the same conversation.
  *
  * One writer per file: load() takes `<file>.lock` and a second instance is
- * refused while the owner is alive. A lock left by a dead process is taken over.
+ * refused while the owner is alive. A lock left by a dead process is taken over
+ * by exactly one instance (see takeOverStaleLock).
  */
 export class ThreadMap {
   private links = new Map<string, ThreadLink>()
@@ -73,7 +79,10 @@ export class ThreadMap {
   private owner: LockOwner | undefined
   private readonly lockFile: string
 
-  constructor(private readonly file: string) {
+  constructor(
+    private readonly file: string,
+    private readonly options: ThreadMapOptions = {}
+  ) {
     this.lockFile = `${file}.lock`
   }
 
@@ -163,33 +172,61 @@ export class ThreadMap {
     const tmp = `${this.lockFile}.${owner.token}.tmp`
     await writeFile(tmp, JSON.stringify(owner), { encoding: 'utf8', mode: 0o600 })
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          await link(tmp, this.lockFile)
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-          const current = parseOwner(await readFile(this.lockFile, 'utf8').catch(() => ''))
-          if (current && processAlive(current.pid)) {
-            throw new ThreadMapLockedError(
-              `Another bridge (pid ${current.pid}) is using ${this.file}; stop it first or set a different "stateFile".`
-            )
-          }
-          // Stale lock from a dead process (or unreadable): move it aside and retry once.
-          await rename(this.lockFile, `${this.lockFile}.stale-${owner.token}`).catch(() => {})
-          await unlink(`${this.lockFile}.stale-${owner.token}`).catch(() => {})
-          continue
-        }
-        // Two instances taking over the same stale lock: only the one whose token
-        // is in the file afterwards owns it.
-        if (await this.lockHeldBy(owner)) {
-          this.owner = owner
-          return
-        }
-        break
+      if (!(await this.linkLock(tmp))) {
+        await this.assertLockStale()
+        await this.options.onStaleLock?.()
+        await this.takeOverStaleLock(tmp)
       }
-      throw new ThreadMapLockedError(`Could not take the lock for ${this.file}; another bridge may be starting.`)
+      this.owner = owner
     } finally {
       await unlink(tmp).catch(() => {})
+    }
+  }
+
+  private async linkLock(tmp: string): Promise<boolean> {
+    try {
+      await link(tmp, this.lockFile)
+      return true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false
+      throw err
+    }
+  }
+
+  private async assertLockStale(): Promise<void> {
+    const current = parseOwner(await readFile(this.lockFile, 'utf8').catch(() => ''))
+    if (current && processAlive(current.pid)) {
+      throw new ThreadMapLockedError(
+        `Another bridge (pid ${current.pid}) is using ${this.file}; stop it first or set a different "stateFile".`
+      )
+    }
+  }
+
+  /**
+   * Only the instance that creates the takeover marker may remove a stale lock,
+   * and it re-checks the lock while holding the marker. A live owner's lock is
+   * therefore never removed, however two starting instances interleave.
+   */
+  private async takeOverStaleLock(tmp: string): Promise<void> {
+    const marker = `${this.lockFile}.takeover`
+    try {
+      await writeFile(marker, String(process.pid), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      throw new ThreadMapLockedError(
+        `Another bridge is taking over the stale lock for ${this.file}. If no other bridge is starting, delete ${marker} and start again.`
+      )
+    }
+    try {
+      await this.assertLockStale()
+      await unlink(this.lockFile).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'ENOENT') throw err
+      })
+      if (!(await this.linkLock(tmp))) {
+        throw new ThreadMapLockedError(`Another bridge took the lock for ${this.file} first; stop it first or set a different "stateFile".`)
+      }
+    } finally {
+      await unlink(marker).catch(() => {})
     }
   }
 

@@ -243,6 +243,87 @@ describe('ThreadMap', () => {
     assert.deepEqual(Object.keys(JSON.parse(await readFile(file, 'utf8')).links), ['om_a'])
   })
 
+  it('does not let a slower instance move a lock another instance just took over (review replay)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-race-'))
+    const file = path.join(dir, 'threads.json')
+    const dead = spawnSync(process.execPath, ['-e', '']).pid
+    await writeFile(`${file}.lock`, JSON.stringify({ pid: dead, token: 'old' }), 'utf8')
+
+    let seenStale!: () => void
+    const bSawStale = new Promise<void>((r) => (seenStale = r))
+    let resume!: () => void
+    const bResume = new Promise<void>((r) => (resume = r))
+    const b = new ThreadMap(file, {
+      onStaleLock: async () => {
+        seenStale()
+        await bResume
+      }
+    })
+    const bLoad = b.load()
+    await bSawStale
+
+    // A takes over the same stale lock while B is paused after judging it stale.
+    const a = new ThreadMap(file)
+    await a.load()
+    await a.set('om_a', 'th-a', 'oc_1')
+
+    resume()
+    await assert.rejects(bLoad, ThreadMapLockedError)
+    await assert.rejects(b.set('om_b', 'th-b', 'oc_1'), ThreadMapError)
+
+    await a.set('om_c', 'th-c', 'oc_1')
+    const links = JSON.parse(await readFile(file, 'utf8')).links
+    assert.deepEqual(Object.keys(links).sort(), ['om_a', 'om_c'])
+    await assert.rejects(stat(`${file}.lock.takeover`), { code: 'ENOENT' })
+    await a.close()
+  })
+
+  it('lets exactly one of two instances take over a stale lock at the same moment', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-race2-'))
+    const file = path.join(dir, 'threads.json')
+    const dead = spawnSync(process.execPath, ['-e', '']).pid
+    await writeFile(`${file}.lock`, JSON.stringify({ pid: dead, token: 'old' }), 'utf8')
+
+    let arrived = 0
+    let go!: () => void
+    const barrier = new Promise<void>((r) => (go = r))
+    const hook = async () => {
+      if (++arrived === 2) go()
+      await barrier
+    }
+    const maps = [new ThreadMap(file, { onStaleLock: hook }), new ThreadMap(file, { onStaleLock: hook })]
+    const results = await Promise.allSettled(maps.map((m) => m.load()))
+    const winners = results.flatMap((r, i) => (r.status === 'fulfilled' ? [maps[i]!] : []))
+    const losers = results.flatMap((r) => (r.status === 'rejected' ? [r.reason as unknown] : []))
+    assert.equal(winners.length, 1)
+    assert.equal(losers.length, 1)
+    assert.ok(losers[0] instanceof ThreadMapLockedError)
+
+    const winner = winners[0]!
+    const loser = maps.find((m) => m !== winner)!
+    await winner.set('om_a', 'th-a', 'oc_1')
+    await assert.rejects(loser.set('om_b', 'th-b', 'oc_1'), ThreadMapError)
+    await winner.set('om_c', 'th-c', 'oc_1')
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(file, 'utf8')).links).sort(), ['om_a', 'om_c'])
+    await winner.close()
+    await assert.rejects(stat(`${file}.lock`), { code: 'ENOENT' })
+  })
+
+  it('refuses to start while a takeover marker is left behind, and says how to clear it', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-marker-'))
+    const file = path.join(dir, 'threads.json')
+    const dead = spawnSync(process.execPath, ['-e', '']).pid
+    const staleLock = JSON.stringify({ pid: dead, token: 'old' })
+    await writeFile(`${file}.lock`, staleLock, 'utf8')
+    await writeFile(`${file}.lock.takeover`, String(dead), 'utf8')
+    await assert.rejects(new ThreadMap(file).load(), (err: unknown) => {
+      assert.ok(err instanceof ThreadMapLockedError)
+      assert.ok(err.message.includes(`${file}.lock.takeover`), err.message)
+      return true
+    })
+    assert.equal(await readFile(`${file}.lock`, 'utf8'), staleLock)
+  })
+
   it('refuses a damaged state file and leaves it untouched', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-bad-'))
     const file = path.join(dir, 'threads.json')
