@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { spawnCli } from './cliRunner'
 
 export interface ExecResult {
@@ -163,19 +162,6 @@ export async function resolveChiefOfStaff(exec: MausBotExec): Promise<{ id: stri
   return { id: chief.id as string, name: typeof chief.name === 'string' ? chief.name : (chief.id as string) }
 }
 
-/** Stable tag for a new conversation's title, derived from its first message's --send-id. */
-export function conversationTag(sendId: string): string {
-  return `fb-${createHash('sha256').update(sendId).digest('hex').slice(0, 10)}`
-}
-
-/** `[tag] first line`, within the CLI's 80-character title limit; leading `[` keeps it from looking like a flag. */
-export function taggedTitle(tag: string, text: string): string {
-  const firstLine = text.split('\n').map((l) => l.trim()).find(Boolean) ?? ''
-  return `[${tag}] ${firstLine}`.slice(0, 80).trimEnd()
-}
-
-export type FindOutcome = { kind: 'found'; threadId: string } | { kind: 'not-found' } | { kind: 'failed' }
-
 function shortDetail(res: ExecResult): string {
   const line = (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop() ?? ''
   return line.slice(0, 300)
@@ -226,8 +212,6 @@ export class MausBotClient {
     threadId?: string
     sendId: string
     onThread?: (threadId: string) => void | Promise<void>
-    /** Title for a new conversation; ignored when continuing one. */
-    title?: string
     /** Aborting it kills the running CLI process. */
     signal?: AbortSignal
   }): Promise<ReplyOutcome> {
@@ -237,7 +221,6 @@ export class MausBotClient {
       '-',
       '--task',
       params.threadId ?? 'new',
-      ...(!params.threadId && params.title ? ['--title', params.title] : []),
       '--send-id',
       params.sendId,
       '--json',
@@ -296,23 +279,5 @@ export class MausBotClient {
     const listBot = listDoc?.bot as { id?: unknown } | undefined
     replies = pickBotReplies(listDoc?.messages, since, typeof listBot?.id === 'string' ? listBot.id : botId)
     return { kind: 'replied', threadId, replies }
-  }
-
-  /** Read-only: the conversation whose title starts with `[tag]`, via `threads list`. */
-  async findConversation(tag: string, signal?: AbortSignal): Promise<FindOutcome> {
-    let res: ExecResult
-    try {
-      res = await this.exec(['threads', 'list', this.bot, '--json', '--quiet'], undefined, signal)
-    } catch {
-      return { kind: 'failed' }
-    }
-    if (res.exitCode !== MAUSBOT_EXIT.done) return { kind: 'failed' }
-    const list = parseJsonDocument(res.stdout)?.threads
-    if (!Array.isArray(list)) return { kind: 'failed' }
-    const prefix = `[${tag}]`
-    const hit = (list as Array<Record<string, unknown>>).find(
-      (t) => typeof t?.id === 'string' && typeof t.title === 'string' && t.title.startsWith(prefix)
-    )
-    return hit ? { kind: 'found', threadId: hit.id as string } : { kind: 'not-found' }
   }
 }

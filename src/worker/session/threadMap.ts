@@ -159,12 +159,6 @@ export class ThreadMap {
     }
   }
 
-  async clearPending(topic: string): Promise<void> {
-    if (!this.owner) throw new ThreadMapError(`Thread map is not loaded: ${this.file}`)
-    if (!this.pendingTopics.delete(topic)) return
-    await this.persist()
-  }
-
   async set(anchor: string, mausbotThreadId: string, chatId: string): Promise<void> {
     if (!this.owner) throw new ThreadMapError(`Thread map is not loaded: ${this.file}`)
     this.pendingTopics.delete(anchor)

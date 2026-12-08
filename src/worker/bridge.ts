@@ -96,6 +96,8 @@ interface PendingConfirm {
 const CONFIRM_TTL_MS = 30 * 60_000
 const STOPPED_BODY = '已停止等待回复。MausBot 里的任务可能还在继续，结果可以到 MausBot 里查看。'
 const SHUTDOWN_NOTICE = '桥正在停止（重启），这条没有送到 MausBot，请稍后重发。'
+const SHUTDOWN_UNANSWERED_BODY =
+  '桥正在停止（重启），没等到 MausBot 的回复。这条可能已经送到 MausBot，请先到 MausBot 查看；没有的话请稍后重发。'
 
 export class BridgeService {
   private readonly allowed: Set<string>
@@ -289,11 +291,13 @@ export class BridgeService {
       const ctx = await prepare()
       if (!ctx) return
       if (turn.queued() && !this.stopped) {
-        await this.replyText(client, ctx, '上一条还在处理，这条已排队，处理完会接着发给 MausBot。').catch((err) => {
+        const queuedNotice = this.replyText(client, ctx, '上一条还在处理，这条已排队，处理完会接着发给 MausBot。').catch((err) => {
           this.opts.logs.error('bridge', `Could not send the queued notice: ${String(err)}`)
         })
+        await Promise.race([queuedNotice, this.stopping])
       }
-      // On a stop, a queued message is answered at once, without waiting for the turn ahead to finish its card.
+      // On a stop, a queued message is answered at once: it waits neither for its own queued notice
+      // nor for the turn ahead to finish its card.
       await Promise.race([turn.previous, this.stopping])
       if (this.stopped) {
         this.opts.logs.info('bridge', `Message ${ctx.sourceId} was not sent: the bridge is stopping.`)
@@ -343,11 +347,11 @@ export class BridgeService {
           signal: controller.signal
         })
         status = controller.signal.aborted ? 'cancelled' : 'done'
-        if (status === 'cancelled') body = STOPPED_BODY
+        if (status === 'cancelled') body = this.stopped ? SHUTDOWN_UNANSWERED_BODY : STOPPED_BODY
       } catch (err) {
         if (controller.signal.aborted) {
           status = 'cancelled'
-          body = STOPPED_BODY
+          body = this.stopped ? SHUTDOWN_UNANSWERED_BODY : STOPPED_BODY
         } else if (err instanceof AgentReplyError) {
           status = 'error'
           body = err.message

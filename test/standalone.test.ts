@@ -3,7 +3,6 @@ import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { conversationTag } from '../src/worker/agents/mausbot.ts'
 import type { BridgeConfig } from '../src/worker/config.ts'
 import { FeishuConnection } from '../src/worker/feishu/connection.ts'
 import { startBridge, type RunningBridge } from '../src/worker/service.ts'
@@ -35,11 +34,13 @@ async function harness(
   script: FakeScript,
   overrides: Partial<BridgeConfig> = {},
   stateDir?: string,
-  options: { holdCardUpdates?: boolean } = {}
+  options: { holdCardUpdates?: boolean; holdQueuedNotice?: boolean } = {}
 ) {
   const dir = stateDir ?? (await mkdtemp(path.join(os.tmpdir(), 'fb-standalone-')))
   let releaseCardUpdates = () => {}
   const cardUpdatesHeld = new Promise<void>((resolve) => (releaseCardUpdates = resolve))
+  let releaseQueuedNotice = () => {}
+  const queuedNoticeHeld = new Promise<void>((resolve) => (releaseQueuedNotice = resolve))
   const fake = await createFakeMausbot(script)
   const lines: string[] = []
   const logs = new LogStore((line) => lines.push(line))
@@ -53,7 +54,9 @@ async function harness(
       const target = /messages\/([^/]+)\/reply/.exec(call.url)?.[1] ?? ''
       const inThread = (call.data as { reply_in_thread?: boolean } | undefined)?.reply_in_thread
       const thread = inThread ? (threadOf.get(target) ?? `omt_${target}`) : undefined
-      return { code: 0, data: { message_id: `om_reply_${++replyNo}`, ...(thread ? { thread_id: thread } : {}) } }
+      const answer = { code: 0, data: { message_id: `om_reply_${++replyNo}`, ...(thread ? { thread_id: thread } : {}) } }
+      if (options.holdQueuedNotice && JSON.stringify(call.data).includes('已排队')) return queuedNoticeHeld.then(() => answer)
+      return answer
     }
     if (call.method === 'patch') {
       return options.holdCardUpdates ? cardUpdatesHeld.then(() => ({ code: 0, data: {} })) : { code: 0, data: {} }
@@ -84,6 +87,7 @@ async function harness(
     calls,
     patches,
     releaseCardUpdates,
+    releaseQueuedNotice,
     deliver: (msg: Parameters<typeof textMessage>[0]) => {
       if (msg.threadId) threadOf.set(msg.messageId, msg.threadId)
       return ws.sockets[0]!.deliver(textMessage(msg))
@@ -379,7 +383,85 @@ describe('standalone service: Feishu → MausBot', () => {
     await h.stop()
   })
 
-  it('after a failed link save and a restart, a follow-up without @ finds the conversation and continues it', async () => {
+  it('on a stop, a message MausBot has not answered yet gets a resend hint on its card', async () => {
+    const h = await harness({ send: [{ exit: 0, stdout: sentDoc('th-1', T0), delayMs: 5000 }] }, { bot: BOT_ID })
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(async () => (await sendTasks(h.fake)).length === 1, 'message handed to MausBot, no answer yet')
+
+    const started = Date.now()
+    await h.running.service.shutdown(3000)
+    assert.ok(Date.now() - started < 3000, 'answered before the time limit')
+    const card = h.patches().find((p) => p.includes('没等到 MausBot 的回复'))
+    assert.ok(card, 'the unanswered card says the bridge stopped')
+    assert.match(card!, /请先到 MausBot 查看/)
+    assert.match(card!, /请稍后重发/)
+    assert.deepEqual(await verbs(h.fake), ['send'], 'no wait was started after the stop')
+    await h.stop()
+  })
+
+  it('on a stop, a queued follow-up is told to resend even while its queued notice has not gone out', async () => {
+    const h = await harness(
+      { send: [{ exit: 0, stdout: sentDoc('th-1', T0), delayMs: 5000 }] },
+      { bot: BOT_ID },
+      undefined,
+      { holdQueuedNotice: true }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(async () => (await sendTasks(h.fake)).length === 1, 'first message being sent')
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '再补一句', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => h.replies().some((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('已排队')), 'queued notice in flight')
+
+    const started = Date.now()
+    await h.running.service.shutdown(3000)
+    assert.ok(Date.now() - started < 3000, 'answered before the time limit')
+    const notice = h.replies().find((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('没有送到 MausBot'))
+    assert.ok(notice, 'the queued sender is told to resend although the queued notice is still stuck')
+    assert.equal((notice!.data as { reply_in_thread?: boolean }).reply_in_thread, true, 'in the original topic')
+    h.releaseQueuedNotice()
+    const sends = (await h.fake.calls()).filter((c) => c.args[0] === 'send')
+    assert.deepEqual(sends.map((c) => c.stdin), ['第一句'], 'the queued follow-up never reached MausBot')
+    await h.stop()
+  })
+
+  it('when the first send fails without a conversation id it keeps the recovery record and opens nothing in that topic', async () => {
+    const h = await harness({ send: [{ exit: 1, stderr: 'connection reset' }] }, { bot: BOT_ID })
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('第一条消息的发送结果待核对')), 'unconfirmed notice')
+    const first = h.patches().find((p) => p.includes('第一条消息的发送结果待核对'))!
+    assert.match(first, /调用 MausBot 命令行出错/, 'the CLI error is still shown')
+    assert.match(first, /请到 MausBot 查看/)
+    assert.match(first, /template\W+red/, 'shown as an error card')
+    assert.ok(h.replies().some((c) => c.url.includes('/om_1/reply')), 'answered in the original topic')
+    const send = (await h.fake.calls()).find((c) => c.args[0] === 'send')!
+    assert.ok(!send.args.includes('--title'), 'no title tag is set')
+    const record = (await stateFile(h.dir))?.pending
+    assert.deepEqual(Object.keys(record ?? {}), ['omt_om_1'], 'the recovery record is kept')
+
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '还在吗', threadId: 'omt_om_1', mentionBot: true })
+    await until(() => h.patches().filter((p) => p.includes('第一条消息的发送结果待核对')).length === 2, 'second notice')
+    assert.deepEqual(await sendTasks(h.fake), ['new'], 'the second @ opens no new conversation')
+    assert.deepEqual(await verbs(h.fake), ['send'], 'nothing else is called')
+    await h.stop()
+
+    const again = await harness(
+      { send: [{ exit: 0, stdout: sentDoc('th-2', T0) }], wait: [{ exit: 0, stdout: waitDoc('th-2', [botText('m9', T0 + 5, '新话题的回复')]) }] },
+      { bot: BOT_ID },
+      h.dir
+    )
+    await again.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '重启后呢', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => again.patches().some((p) => p.includes('第一条消息的发送结果待核对')), 'notice after restart')
+    assert.deepEqual(await verbs(again.fake), [], 'nothing sent after the restart either')
+    assert.deepEqual((await stateFile(h.dir))?.pending, record, 'the recovery record is unchanged')
+    assert.deepEqual((await stateFile(h.dir))?.links, {})
+
+    // A message in a new topic is not blocked.
+    await again.deliver({ messageId: 'om_4', senderOpenId: KINSO, text: '新话题', mentionBot: true })
+    await until(() => again.patches().some((p) => p.includes('新话题的回复')), 'new topic answered')
+    assert.deepEqual(await sendTasks(again.fake), ['new'])
+    await again.stop()
+  })
+
+  it('after a failed link save and a restart, the topic says the first send is unconfirmed and opens nothing', async () => {
     const h = await harness(
       {
         send: [{ exit: 0, stdout: sentDoc('th-1', T0), delayMs: 800 }],
@@ -396,65 +478,39 @@ describe('standalone service: Feishu → MausBot', () => {
     } finally {
       await chmod(h.dir, 0o700)
     }
-    const firstSend = (await h.fake.calls()).find((c) => c.args[0] === 'send')!
-    const title = firstSend.args[firstSend.args.indexOf('--title') + 1]!
-    assert.match(title, /^\[fb-[0-9a-f]{10}\] 第一句$/)
     const saved = await stateFile(h.dir)
     assert.deepEqual(Object.keys(saved?.links ?? {}), [], 'the link itself was not saved')
     assert.ok(!JSON.stringify(saved).includes('第一句'), 'the recovery record holds no message text')
     await h.stop()
 
-    const again = await harness(
-      {
-        threads: [
-          {
-            exit: 0,
-            stdout: {
-              bot: { id: BOT_ID, name: '幕僚长' },
-              threads: [
-                { id: 'th-other', title: '[fb-0000000000] 别的话题' },
-                { id: 'th-1', title }
-              ]
-            }
-          }
-        ],
-        send: [{ exit: 0, stdout: sentDoc('th-1', T0 + 100) }],
-        wait: [{ exit: 0, stdout: waitDoc('th-1', [botText('m2', T0 + 105, '重启后接上了原对话')]) }]
-      },
-      { bot: BOT_ID },
-      h.dir
-    )
+    const again = await harness({ send: [{ exit: 0, stdout: sentDoc('th-2', T0 + 100) }] }, { bot: BOT_ID }, h.dir)
     await again.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '还在吗', rootId: 'om_1', threadId: 'omt_om_1' })
-    await until(() => again.patches().some((p) => p.includes('重启后接上了原对话')), 'continued after restart')
-    assert.deepEqual(await verbs(again.fake), ['threads', 'send', 'wait'])
-    assert.deepEqual(await sendTasks(again.fake), ['th-1'], 'no new conversation')
-    const after = await stateFile(h.dir)
-    assert.equal((after?.links.omt_om_1 as { mausbotThreadId?: string } | undefined)?.mausbotThreadId, 'th-1')
-    assert.equal(after?.pending, undefined, 'the recovery record is replaced by the link')
+    await until(() => again.patches().some((p) => p.includes('第一条消息的发送结果待核对')), 'unconfirmed notice')
+    assert.deepEqual(await verbs(again.fake), [], 'no lookup, no send, no new conversation')
+    assert.deepEqual((await stateFile(h.dir))?.pending, saved?.pending, 'the recovery record is kept')
     await again.stop()
   })
 
-  it('after a restart, when the title lookup finds nothing it keeps the recovery record, points to the original and opens nothing', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'fb-standalone-'))
-    const pending = { omt_om_1: { sendId: 'feishu-om_1', chatId: 'oc_1', createdAt: T0 } }
-    await writeFile(path.join(dir, 'threads.json'), JSON.stringify({ version: 1, links: {}, pending }))
-    const tag = conversationTag('feishu-om_1')
-    const renamed = { exit: 0, stdout: { bot: { id: BOT_ID, name: '幕僚长' }, threads: [{ id: 'th-1', title: '改过名的对话' }] } }
-    const h = await harness({ threads: [renamed, renamed], send: [{ exit: 0, stdout: sentDoc('th-2', T0) }] }, { bot: BOT_ID }, dir)
+  it('a first send that fails but names its conversation links the topic instead of leaving it unconfirmed', async () => {
+    const h = await harness(
+      {
+        send: [
+          { exit: 1, stdout: { taskId: 'th-1', error: 'wake failed' } },
+          { exit: 0, stdout: sentDoc('th-1', T0 + 100) }
+        ],
+        wait: [{ exit: 0, stdout: waitDoc('th-1', [botText('m2', T0 + 105, '接上了')]) }]
+      },
+      { bot: BOT_ID }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('调用 MausBot 命令行出错')), 'CLI error card')
+    assert.ok(!h.patches().some((p) => p.includes('待核对')), 'not reported as unconfirmed')
+    assert.equal((await storedLinks(h.dir)).omt_om_1?.mausbotThreadId, 'th-1')
+    assert.equal((await stateFile(h.dir))?.pending, undefined)
 
-    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '还在吗', rootId: 'om_1', threadId: 'omt_om_1' })
-    await until(() => h.patches().some((p) => p.includes('没找到那个对话')), 'not-found notice')
-    const card = h.patches().find((p) => p.includes('没找到那个对话'))!
-    assert.match(card, /template\W+red/, 'shown as an error card')
-    assert.ok(card.includes(`[${tag}]`), 'names the title to look for')
-    assert.match(card, /核对原对话/)
-    assert.ok(h.replies().some((c) => c.url.includes('/om_2/reply')), 'answered in the original topic')
-
-    await h.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '再试一次', rootId: 'om_1', threadId: 'omt_om_1' })
-    await until(() => h.patches().filter((p) => p.includes('没找到那个对话')).length === 2, 'second notice')
-    assert.deepEqual(await verbs(h.fake), ['threads', 'threads'], 'nothing sent, no new conversation')
-    assert.deepEqual((await stateFile(dir))?.pending, pending, 'the recovery record is kept')
-    assert.deepEqual((await stateFile(dir))?.links, {})
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '再试', threadId: 'omt_om_1' })
+    await until(() => h.patches().some((p) => p.includes('接上了')), 'continued')
+    assert.deepEqual(await sendTasks(h.fake), ['new', 'th-1'])
     await h.stop()
   })
 

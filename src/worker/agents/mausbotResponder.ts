@@ -1,15 +1,15 @@
 import { AgentReplyError, type AgentResponder } from '../bridge'
 import type { ThreadMap } from '../session/threadMap'
 import type { LogStore } from '../store/logStore'
-import { conversationTag, MAUSBOT_EXIT, taggedTitle, type MausBotClient, type ReplyOutcome } from './mausbot'
+import { MAUSBOT_EXIT, type MausBotClient, type ReplyOutcome } from './mausbot'
 
 export const APPROVAL_REPLY = 'MausBot 这边在等人批准或补充信息，请到 MausBot 里批准后，再在这个话题里接着说。'
 
 const NO_TOPIC_NOTE = '（飞书没有返回话题号，这次对话不会被记住；之后请重新 @ 我，会另开对话。）'
 
 export interface MausBotResponderOptions {
-  client: Pick<MausBotClient, 'ask' | 'findConversation'>
-  threads: Pick<ThreadMap, 'get' | 'set' | 'has' | 'getPending' | 'setPending' | 'clearPending'>
+  client: Pick<MausBotClient, 'ask'>
+  threads: Pick<ThreadMap, 'get' | 'set' | 'has' | 'getPending' | 'setPending'>
   logs: LogStore
   /** Shown as the reply card title. */
   name: string
@@ -50,17 +50,9 @@ const PENDING_SAVE_FAILED =
   '没能在状态文件里先记下这个话题（用来重启后找回对话），这条先不发给 MausBot。' +
   '请检查配置里 stateFile 所在目录能否写入，然后再发一次。'
 
-const RECOVERY_LOOKUP_FAILED =
-  '桥重启前这个话题已经开了 MausBot 对话，但现在没查到对话列表，这条先不发，免得另开对话。请稍后在这个话题里再发一次。'
-
-function recoveryNotFoundNotice(tag: string): string {
-  return (
-    `桥重启前这个话题的第一条消息已经发给过 MausBot（对话标题以 [${tag}] 开头），` +
-    '但现在按这个标题没找到那个对话，可能被改了名或删了。这条先不发，也不会另开对话。' +
-    `请到 MausBot 里核对原对话：要接着原对话，把它的标题改回以 [${tag}] 开头，再在这个话题里发一次；` +
-    '确认原对话已经没有了，请开一个新话题再 @ 我。'
-  )
-}
+const FIRST_SEND_UNCONFIRMED =
+  '第一条消息的发送结果待核对，请到 MausBot 查看。核对清楚之前，这个话题里的消息先不发给 MausBot，也不会另开对话；' +
+  '要接着聊，请开一个新话题再 @ 我。'
 
 /** One Feishu topic (thread) = one MausBot conversation, remembered in the thread map. */
 export function createMausBotResponder(opts: MausBotResponderOptions): MausBotResponder {
@@ -80,36 +72,9 @@ export function createMausBotResponder(opts: MausBotResponderOptions): MausBotRe
     }
   }
 
-  /**
-   * After a restart, a topic with only a recovery record: the conversation id was never stored, and the
-   * CLI lists no field that ties a conversation to its first --send-id, so the title tag is the only lead.
-   */
-  async function recover(topic: string, signal: AbortSignal): Promise<void> {
-    const pending = threads.getPending(topic)
-    if (!pending || threads.has(topic) || unsaved.has(topic)) return
-    const tag = conversationTag(pending.sendId)
-    const found = await client.findConversation(tag, signal)
-    if (signal.aborted) return
-    if (found.kind === 'failed') {
-      logs.error('mausbot', `Could not list conversations to recover topic ${topic}`)
-      throw new AgentReplyError(RECOVERY_LOOKUP_FAILED)
-    }
-    if (found.kind === 'not-found') {
-      // A renamed conversation looks the same as none: keep the record rather than open a second one.
-      logs.error('mausbot', `Topic ${topic}: no conversation titled [${tag}]; kept its recovery record, sent nothing.`)
-      throw new AgentReplyError(recoveryNotFoundNotice(tag))
-    }
-    logs.info('mausbot', `Recovered topic ${topic} → ${found.threadId}`)
-    if (!(await save(topic, found.threadId, pending.chatId))) {
-      throw new AgentReplyError(saveFailedNotice(found.threadId))
-    }
-  }
-
-  /** The first send failed without naming a conversation: link it if one was made anyway, else drop the record. */
-  async function settleUncreated(topic: string, sendKey: string, chatId: string, signal: AbortSignal): Promise<void> {
-    const found = await client.findConversation(conversationTag(sendKey), signal)
-    if (found.kind === 'found') await save(topic, found.threadId, chatId)
-    else if (found.kind === 'not-found') await threads.clearPending(topic).catch(() => undefined)
+  /** A recovery record with no conversation id: the first send may or may not have opened one. */
+  function unconfirmed(topic: string): boolean {
+    return threads.getPending(topic) !== undefined && !threads.has(topic) && !unsaved.has(topic)
   }
 
   function toReply(outcome: ReplyOutcome): string {
@@ -148,7 +113,11 @@ export function createMausBotResponder(opts: MausBotResponderOptions): MausBotRe
       if (topic && waiting && !(await save(topic, waiting.conversation, waiting.chatId))) {
         throw new AgentReplyError(saveFailedNotice(waiting.conversation))
       }
-      if (topic) await recover(topic, signal)
+      // Kept until a person clears the record: a second conversation for the topic is worse than a pause.
+      if (topic && unconfirmed(topic)) {
+        logs.error('mausbot', `Topic ${topic}: its first send is unconfirmed; kept the recovery record, sent nothing.`)
+        throw new AgentReplyError(FIRST_SEND_UNCONFIRMED)
+      }
       if (signal.aborted) return ''
       const known = topic ? threads.get(topic)?.mausbotThreadId : undefined
       if (topic && !known) {
@@ -163,7 +132,6 @@ export function createMausBotResponder(opts: MausBotResponderOptions): MausBotRe
       const outcome = await client.ask({
         text,
         ...(known ? { threadId: known } : {}),
-        ...(topic && !known ? { title: taggedTitle(conversationTag(sendKey), text) } : {}),
         sendId: sendKey,
         signal,
         onThread: async (conversation) => {
@@ -172,7 +140,10 @@ export function createMausBotResponder(opts: MausBotResponderOptions): MausBotRe
         }
       })
       if (signal.aborted) return ''
-      if (topic && !known && !outcome.threadId) await settleUncreated(topic, sendKey, chatId, signal)
+      // A failed send that still named its conversation: link it, so the topic is not left unconfirmed.
+      if (topic && !known && outcome.threadId && !threads.has(topic) && !unsaved.has(topic)) {
+        savedOk = await save(topic, outcome.threadId, chatId)
+      }
 
       let reply: string
       let failure: AgentReplyError | undefined
@@ -185,6 +156,9 @@ export function createMausBotResponder(opts: MausBotResponderOptions): MausBotRe
       }
       if (!savedOk && outcome.threadId) {
         throw new AgentReplyError(`${saveFailedNotice(outcome.threadId)}\n\n${reply}`)
+      }
+      if (failure && topic && unconfirmed(topic)) {
+        throw new AgentReplyError(`${failure.message}\n\n${FIRST_SEND_UNCONFIRMED}`)
       }
       if (failure) throw failure
       return topic ? reply : `${reply}\n\n${NO_TOPIC_NOTE}`
