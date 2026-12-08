@@ -403,11 +403,11 @@ describe('BridgeService', () => {
     assert.equal(agent.calls[0]!.signal.aborted, false)
 
     const stopped = await service.handleCardAction(client, { action: 'stop', sessionKey, operatorOpenId: KINSO })
-    assert.deepEqual(stopped, { toast: { type: 'success', content: '已停止' } })
+    assert.deepEqual(stopped, { toast: { type: 'success', content: '已停止等待回复' } })
     await run
     const patch = sent.find((s) => s.kind === 'patch')
     assert.ok(patch)
-    assert.match(patch.content, /已停止。/)
+    assert.match(patch.content, /已停止等待回复。MausBot 里的任务可能还在继续/)
     assert.equal(service.activeTasks, 0)
 
     const late = await service.handleCardAction(client, { action: 'stop', sessionKey, operatorOpenId: KINSO })
@@ -441,6 +441,47 @@ describe('BridgeService', () => {
     assert.equal(approved.toast?.content, '已确认')
     await eventually(() => sent.some((s) => s.kind === 'patch' && s.content.includes('答复：这次执行')), 'approved run')
     assert.deepEqual(agent.calls.map((c) => c.text), ['这次执行'])
+  })
+
+  it('queues a follow-up that arrives before the first reply card opened the thread (review replay)', async () => {
+    const { logs } = captureLogs()
+    const { client, sent } = createFakeClient()
+    const requests: { text: string; topic?: string }[] = []
+    let releaseEnrich!: () => void
+    const firstEnrich = new Promise<void>((resolve) => (releaseEnrich = resolve))
+    const service = new BridgeService({
+      logs,
+      allowedOpenIds: [KINSO],
+      botKey: APP_ID,
+      agent: {
+        name: '测试智能体',
+        async respond({ text, topic }) {
+          requests.push({ text, ...(topic ? { topic } : {}) })
+          return `答复：${text}`
+        }
+      },
+      enrich: (async ({ msg }: { msg: ParsedFeishuMessage }) => {
+        if (msg.messageId === 'om_1') await firstEnrich
+        return { promptText: msg.cleanText, downloadedImages: [], downloadedFiles: [], warnings: [] }
+      }) as unknown as NonNullable<ConstructorParameters<typeof BridgeService>[0]['enrich']>
+    })
+    const first = service.handleMessage(client, parsed({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true }))
+    await settle()
+    assert.equal(sent.length, 0, 'no reply card yet')
+    // Feishu already put the follow-up in a thread rooted at om_1; no @mention.
+    const second = service.handleMessage(
+      client,
+      parsed({ messageId: 'om_2', senderOpenId: KINSO, text: '再补一句', rootId: 'om_1', threadId: 'omt_om_1' })
+    )
+    await settle()
+    assert.deepEqual(requests, [], 'the follow-up waits for the first message')
+    releaseEnrich()
+    await Promise.all([first, second])
+    assert.deepEqual(requests, [
+      { text: '第一句', topic: 'omt_om_1' },
+      { text: '再补一句', topic: 'omt_om_1' }
+    ])
+    assert.ok(sent.some((m) => m.messageId === 'om_2' && m.content.includes('已排队')), 'told it is queued')
   })
 
   it('accepts follow-up buttons only from allowlisted operators', async () => {

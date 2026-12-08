@@ -18,8 +18,8 @@ export interface AgentRequest {
   text: string
   senderOpenId: string
   chatId: string
-  /** Root message of the Feishu topic: one topic = one agent conversation. */
-  anchor: string
+  /** Feishu thread_id of the topic: one topic = one agent conversation. Absent when Feishu returned none. */
+  topic?: string
   /** Stable per inbound message, so a redelivered event is not answered twice. */
   sendKey: string
   signal: AbortSignal
@@ -44,21 +44,48 @@ export interface BridgeServiceOptions {
   /** Opaque id written into card buttons. */
   botKey?: string
   enrich?: typeof enrichIncomingMessage
-  /** True when a topic already has a conversation: group replies there need no @mention. */
-  knownTopic?: (anchor: string) => boolean
+  /** True when a Feishu thread already has a conversation: group replies there need no @mention. */
+  knownTopic?: (thread: string) => boolean
 }
 
 interface TaskContext {
   chatId: string
   chatType: FeishuChatType
-  threadId?: string
+  /** Feishu thread the message was sent in. */
+  thread?: string
+  /** Root of the message's reply chain. */
+  rootId?: string
+  /** Inbound message (or card) this task answers. */
+  sourceId: string
   replyToMessageId?: string
   senderOpenId: string
-  anchor: string
   sendKey: string
-  sessionKey: string
+  /** Identifies the running task for the stop button. */
+  taskKey: string
   text: string
   voiceTranscript?: string
+}
+
+/**
+ * A topic with turns in flight. Turns run one after another, so a follow-up
+ * sent while the first message is still opening its conversation waits for it.
+ */
+interface ActiveTopic {
+  chatId: string
+  /** Known once the message or the bridge's reply landed in a Feishu thread. */
+  thread?: string
+  /** First message of the topic, for follow-ups that arrive before its thread id is known. */
+  rootMessageId: string
+  tail: Promise<void>
+  turns: number
+}
+
+interface Turn {
+  topic: ActiveTopic
+  /** Resolves when the previous turn in the topic has finished. */
+  previous: Promise<void>
+  queued: () => boolean
+  close: () => void
 }
 
 interface PendingConfirm {
@@ -67,10 +94,13 @@ interface PendingConfirm {
 }
 
 const CONFIRM_TTL_MS = 30 * 60_000
+const STOPPED_BODY = '已停止等待回复。MausBot 里的任务可能还在继续，结果可以到 MausBot 里查看。'
 
 export class BridgeService {
   private readonly allowed: Set<string>
   private readonly running = new Map<string, { initiator: string; controller: AbortController }>()
+  private readonly topics = new Set<ActiveTopic>()
+  private stopped = false
   private readonly pending = new Map<string, PendingConfirm>()
   private readonly enrich: typeof enrichIncomingMessage
   private readonly botKey: string
@@ -81,13 +111,14 @@ export class BridgeService {
     this.botKey = opts.botKey ?? 'feishu-bridge'
   }
 
-  /** Tasks still running, by session key (tests and shutdown). */
+  /** Tasks still running, by task key (tests and shutdown). */
   get activeTasks(): number {
     return this.running.size
   }
 
-  /** Cancels every running reply (shutdown). */
+  /** Cancels every running reply and drops queued ones (shutdown). */
   abortAll(): void {
+    this.stopped = true
     for (const task of this.running.values()) task.controller.abort()
   }
 
@@ -97,28 +128,13 @@ export class BridgeService {
       logs.info('bridge', `Ignored message ${msg.messageId}: sender is not on the allowlist`)
       return
     }
-    const anchor = msg.rootId || msg.messageId
-    if (msg.chatType !== 'p2p' && !msg.mentionedBot && !this.opts.knownTopic?.(anchor)) return
+    const thread = msg.feishuThreadId
+    const active = this.findTopic(msg.chatId, thread, msg.rootId)
+    if (msg.chatType !== 'p2p' && !msg.mentionedBot && !active && !(thread && this.opts.knownTopic?.(thread))) return
 
-    const enriched = await this.enrich({ client, botId: this.botKey, msg, logs })
-    const text = enriched.promptText.trim()
-    const ctx: TaskContext = {
-      chatId: msg.chatId,
-      chatType: msg.chatType,
-      ...(msg.threadId ? { threadId: msg.threadId } : {}),
-      replyToMessageId: msg.messageId,
-      senderOpenId: msg.senderOpenId,
-      anchor,
-      sendKey: `feishu-${msg.messageId}`,
-      sessionKey: `${msg.chatId}:${anchor}`,
-      text,
-      ...(enriched.voiceTranscript ? { voiceTranscript: enriched.voiceTranscript } : {})
-    }
-    if (!text) {
-      await this.replyText(client, ctx, '没有读到可以处理的内容。')
-      return
-    }
     if (this.opts.confirmBeforeSend) {
+      const ctx = await this.prepare(client, msg)
+      if (!ctx) return
       this.pruneConfirms()
       const token = randomUUID()
       this.pending.set(token, { ctx, createdAt: Date.now() })
@@ -130,7 +146,32 @@ export class BridgeService {
       })
       return
     }
-    await this.run(client, ctx)
+    // Join the topic before the (possibly slow) enrich, so a quick follow-up queues behind it.
+    const turn = this.openTurn(msg.chatId, thread, msg.rootId, msg.messageId)
+    await this.runTurn(client, turn, () => this.prepare(client, msg))
+  }
+
+  private async prepare(client: Lark.Client, msg: ParsedFeishuMessage): Promise<TaskContext | undefined> {
+    const enriched = await this.enrich({ client, botId: this.botKey, msg, logs: this.opts.logs })
+    const text = enriched.promptText.trim()
+    const ctx: TaskContext = {
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      ...(msg.feishuThreadId ? { thread: msg.feishuThreadId } : {}),
+      ...(msg.rootId ? { rootId: msg.rootId } : {}),
+      sourceId: msg.messageId,
+      replyToMessageId: msg.messageId,
+      senderOpenId: msg.senderOpenId,
+      sendKey: `feishu-${msg.messageId}`,
+      taskKey: `${msg.chatId}:${msg.messageId}`,
+      text,
+      ...(enriched.voiceTranscript ? { voiceTranscript: enriched.voiceTranscript } : {})
+    }
+    if (!text) {
+      await this.replyText(client, ctx, '没有读到可以处理的内容。')
+      return undefined
+    }
+    return ctx
   }
 
   handleCardAction = async (client: Lark.Client, payload: CardActionPayload): Promise<CardActionResponse> => {
@@ -143,7 +184,7 @@ export class BridgeService {
           return { toast: { type: 'error', content: '只有发起人可以停止这个任务' } }
         }
         task.controller.abort()
-        return { toast: { type: 'success', content: '已停止' } }
+        return { toast: { type: 'success', content: '已停止等待回复' } }
       }
       case 'approve':
       case 'reject': {
@@ -159,7 +200,9 @@ export class BridgeService {
         if (payload.action === 'reject') {
           return { toast: { type: 'info', content: '已取消' }, card: { type: 'raw', data: card } }
         }
-        void this.run(client, pending.ctx).catch((err) => {
+        const { ctx } = pending
+        const turn = this.openTurn(ctx.chatId, ctx.thread, ctx.rootId, ctx.sourceId)
+        void this.runTurn(client, turn, async () => ctx).catch((err) => {
           this.opts.logs.error('bridge', `Confirmed task failed: ${String(err)}`)
         })
         return { toast: { type: 'success', content: '已确认' }, card: { type: 'raw', data: card } }
@@ -168,19 +211,20 @@ export class BridgeService {
         if (!this.allowed.has(operator)) {
           return { toast: { type: 'error', content: '你不在这个机器人的允许名单里' } }
         }
-        const anchor = payload.openMessageId || randomUUID()
+        const sendKey = `feishu-followup-${randomUUID()}`
         const ctx: TaskContext = {
           chatId: payload.chatId,
           chatType: payload.chatType,
-          ...(payload.threadId ? { threadId: payload.threadId } : {}),
+          ...(payload.threadId ? { thread: payload.threadId } : {}),
+          sourceId: payload.openMessageId || sendKey,
           ...(payload.openMessageId ? { replyToMessageId: payload.openMessageId } : {}),
           senderOpenId: operator,
-          anchor,
-          sendKey: `feishu-followup-${randomUUID()}`,
-          sessionKey: `${payload.chatId}:${anchor}`,
+          sendKey,
+          taskKey: `${payload.chatId}:${sendKey}`,
           text: payload.prompt
         }
-        void this.run(client, ctx).catch((err) => {
+        const turn = this.openTurn(ctx.chatId, ctx.thread, undefined, ctx.sourceId)
+        void this.runTurn(client, turn, async () => ctx).catch((err) => {
           this.opts.logs.error('bridge', `Follow-up task failed: ${String(err)}`)
         })
         return { toast: { type: 'success', content: '已发送追问' } }
@@ -188,14 +232,66 @@ export class BridgeService {
     }
   }
 
-  private async run(client: Lark.Client, ctx: TaskContext): Promise<void> {
-    const { logs, agent } = this.opts
-    if (this.running.has(ctx.sessionKey)) {
-      await this.replyText(client, ctx, '上一条还在处理，等它结束或点「停止」后再发。')
-      return
+  private findTopic(chatId: string, thread?: string, rootId?: string): ActiveTopic | undefined {
+    if (!thread) return undefined
+    for (const topic of this.topics) {
+      if (topic.chatId !== chatId) continue
+      if (topic.thread === thread) return topic
+      if (!topic.thread && rootId && topic.rootMessageId === rootId) {
+        topic.thread = thread
+        return topic
+      }
     }
+    return undefined
+  }
+
+  private openTurn(chatId: string, thread: string | undefined, rootId: string | undefined, sourceId: string): Turn {
+    let topic = this.findTopic(chatId, thread, rootId)
+    if (!topic) {
+      topic = { chatId, ...(thread ? { thread } : {}), rootMessageId: sourceId, tail: Promise.resolve(), turns: 0 }
+      this.topics.add(topic)
+    }
+    const previous = topic.tail
+    let waiting = topic.turns > 0
+    void previous.then(() => (waiting = false))
+    let finish!: () => void
+    topic.tail = new Promise<void>((resolve) => (finish = resolve))
+    topic.turns += 1
+    const owner = topic
+    return {
+      topic,
+      previous,
+      queued: () => waiting,
+      close: () => {
+        finish()
+        owner.turns -= 1
+        if (owner.turns === 0) this.topics.delete(owner)
+      }
+    }
+  }
+
+  private async runTurn(client: Lark.Client, turn: Turn, prepare: () => Promise<TaskContext | undefined>): Promise<void> {
+    try {
+      const ctx = await prepare()
+      if (!ctx) return
+      if (turn.queued()) {
+        await this.replyText(client, ctx, '上一条还在处理，这条已排队，处理完会接着发给 MausBot。').catch((err) => {
+          this.opts.logs.error('bridge', `Could not send the queued notice: ${String(err)}`)
+        })
+      }
+      await turn.previous
+      if (this.stopped) return
+      await this.run(client, ctx, turn.topic)
+    } finally {
+      await turn.previous
+      turn.close()
+    }
+  }
+
+  private async run(client: Lark.Client, ctx: TaskContext, topic: ActiveTopic): Promise<void> {
+    const { logs, agent } = this.opts
     const controller = new AbortController()
-    this.running.set(ctx.sessionKey, { initiator: ctx.senderOpenId, controller })
+    this.running.set(ctx.taskKey, { initiator: ctx.senderOpenId, controller })
     try {
       const card = (status: 'streaming' | 'done' | 'error' | 'cancelled', body: string) =>
         buildReplyCard({
@@ -203,13 +299,16 @@ export class BridgeService {
           body,
           status,
           ...(ctx.voiceTranscript ? { voiceTranscript: ctx.voiceTranscript } : {}),
-          ...(status === 'streaming' ? { stopContext: { botId: this.botKey, sessionKey: ctx.sessionKey } } : {})
+          ...(status === 'streaming' ? { stopContext: { botId: this.botKey, sessionKey: ctx.taskKey } } : {})
         })
-      const cardId = await sendCardReply(client, {
+      const sent = await sendCardReply(client, {
         chatId: ctx.chatId,
         ...(ctx.replyToMessageId ? { replyToMessageId: ctx.replyToMessageId, replyInThread: true } : {}),
         cardJson: card('streaming', '处理中…')
       })
+      const cardId = sent.messageId
+      // The reply opened (or joined) the Feishu thread: that thread id is the topic's key from now on.
+      if (!topic.thread && sent.threadId) topic.thread = sent.threadId
 
       let status: 'done' | 'error' | 'cancelled'
       let body: string
@@ -218,21 +317,21 @@ export class BridgeService {
           text: ctx.text,
           senderOpenId: ctx.senderOpenId,
           chatId: ctx.chatId,
-          anchor: ctx.anchor,
+          ...(topic.thread ? { topic: topic.thread } : {}),
           sendKey: ctx.sendKey,
           signal: controller.signal
         })
         status = controller.signal.aborted ? 'cancelled' : 'done'
-        if (status === 'cancelled') body = '已停止。'
+        if (status === 'cancelled') body = STOPPED_BODY
       } catch (err) {
         if (controller.signal.aborted) {
           status = 'cancelled'
-          body = '已停止。'
+          body = STOPPED_BODY
         } else if (err instanceof AgentReplyError) {
           status = 'error'
           body = err.message
         } else {
-          logs.error('bridge', `Agent failed for ${ctx.sessionKey}: ${String(err)}`)
+          logs.error('bridge', `Agent failed for ${ctx.taskKey}: ${String(err)}`)
           status = 'error'
           body = '处理失败了，请稍后再试。'
         }
@@ -249,7 +348,7 @@ export class BridgeService {
         })
       }
     } finally {
-      this.running.delete(ctx.sessionKey)
+      this.running.delete(ctx.taskKey)
     }
   }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
@@ -37,9 +37,16 @@ async function harness(script: FakeScript, overrides: Partial<BridgeConfig> = {}
   const logs = new LogStore((line) => lines.push(line))
   const ws = createFakeWsFactory()
   let replyNo = 0
+  // Feishu puts a reply_in_thread answer into the replied-to message's thread, or opens one.
+  const threadOf = new Map<string, string>()
   const { http, calls } = createFakeHttp((call) => {
     if (call.url.includes('tenant_access_token')) return { code: 0, tenant_access_token: 't-fake', expire: 7200 }
-    if (call.url.includes('/reply')) return { code: 0, data: { message_id: `om_reply_${++replyNo}` } }
+    if (call.url.includes('/reply')) {
+      const target = /messages\/([^/]+)\/reply/.exec(call.url)?.[1] ?? ''
+      const inThread = (call.data as { reply_in_thread?: boolean } | undefined)?.reply_in_thread
+      const thread = inThread ? (threadOf.get(target) ?? `omt_${target}`) : undefined
+      return { code: 0, data: { message_id: `om_reply_${++replyNo}`, ...(thread ? { thread_id: thread } : {}) } }
+    }
     if (call.method === 'patch') return { code: 0, data: {} }
     throw new Error(`unexpected ${call.method} ${call.url}`)
   })
@@ -66,7 +73,11 @@ async function harness(script: FakeScript, overrides: Partial<BridgeConfig> = {}
     lines,
     calls,
     patches,
-    deliver: (msg: Parameters<typeof textMessage>[0]) => ws.sockets[0]!.deliver(textMessage(msg)),
+    deliver: (msg: Parameters<typeof textMessage>[0]) => {
+      if (msg.threadId) threadOf.set(msg.messageId, msg.threadId)
+      return ws.sockets[0]!.deliver(textMessage(msg))
+    },
+    replies: () => calls.filter((c) => c.url.includes('/reply')),
     stop: async () => {
       await running.stop()
       assert.ok(!lines.join('\n').includes(FAKE_SECRET), 'logs never contain the App Secret')
@@ -80,6 +91,10 @@ async function verbs(fake: FakeMausbot): Promise<string[]> {
 
 function taskArg(args: string[]): string | undefined {
   return args[args.indexOf('--task') + 1]
+}
+
+async function sendTasks(fake: FakeMausbot): Promise<Array<string | undefined>> {
+  return (await fake.calls()).filter((c) => c.args[0] === 'send').map((c) => taskArg(c.args))
 }
 
 async function storedLinks(dir: string): Promise<Record<string, { mausbotThreadId: string }>> {
@@ -105,7 +120,8 @@ describe('standalone service: Feishu → MausBot', () => {
     assert.equal(send.stdin, '帮我看看今天的安排')
     const reply = h.calls.find((c) => c.url.includes('/om_1/reply'))
     assert.equal((reply?.data as { reply_in_thread?: boolean } | undefined)?.reply_in_thread, true)
-    assert.equal((await storedLinks(h.dir)).om_1?.mausbotThreadId, 'th-1')
+    assert.deepEqual(Object.keys(await storedLinks(h.dir)), ['omt_om_1'])
+    assert.equal((await storedLinks(h.dir)).omt_om_1?.mausbotThreadId, 'th-1')
     await h.stop()
   })
 
@@ -126,7 +142,7 @@ describe('standalone service: Feishu → MausBot', () => {
     await until(() => h.patches().some((p) => p.includes('第一次回复')), 'first reply')
 
     // No @mention needed inside a topic the bridge already answers.
-    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '接着说', rootId: 'om_1' })
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '接着说', rootId: 'om_1', threadId: 'omt_om_1' })
     await until(() => h.patches().some((p) => p.includes('第二次回复')), 'second reply')
     const sends = (await h.fake.calls()).filter((c) => c.args[0] === 'send')
     assert.deepEqual(sends.map((c) => taskArg(c.args)), ['new', 'th-1'])
@@ -137,7 +153,7 @@ describe('standalone service: Feishu → MausBot', () => {
       { bot: BOT_ID },
       h.dir
     )
-    await again.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '还在吗', rootId: 'om_1' })
+    await again.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '还在吗', rootId: 'om_1', threadId: 'omt_om_1' })
     await until(() => again.patches().some((p) => p.includes('重启后接上了')), 'reply after restart')
     const resent = (await again.fake.calls()).filter((c) => c.args[0] === 'send')
     assert.deepEqual(resent.map((c) => taskArg(c.args)), ['th-1'])
@@ -176,7 +192,7 @@ describe('standalone service: Feishu → MausBot', () => {
     assert.deepEqual(calls.map((c) => c.args[0]), ['send', 'wait'])
     assert.equal(calls[0]!.args[1], '幕僚长')
     assert.ok(!calls.some((c) => c.args.some((a) => /approve|allow|decide/i.test(a))), 'never answers the approval')
-    assert.equal((await storedLinks(h.dir)).om_1?.mausbotThreadId, 'th-1')
+    assert.equal((await storedLinks(h.dir)).omt_om_1?.mausbotThreadId, 'th-1')
     await h.stop()
   })
 
@@ -187,13 +203,124 @@ describe('standalone service: Feishu → MausBot', () => {
     const card = h.patches().find((p) => p.includes('调用 MausBot 命令行出错'))!
     assert.match(card, /send，退出码 1/)
     assert.match(card, /openmausbot 是否已登录/)
-    assert.match(h.lines.join('\n'), /openmausbot send failed \(exit 1\): Sign in first/)
     await h.stop()
 
     const missing = await harness({}, { bot: BOT_ID, openmausbotPath: path.join(h.dir, 'no-such-openmausbot') })
     await missing.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '你好', mentionBot: true })
     await until(() => missing.patches().some((p) => p.includes('openmausbot was not found')), 'missing CLI card')
     await missing.stop()
+  })
+
+  it('keys a topic by its Feishu thread_id, not root_id (review replay)', async () => {
+    const h = await harness(
+      {
+        send: [
+          { exit: 0, stdout: sentDoc('th-1', T0) },
+          { exit: 0, stdout: sentDoc('th-1', T0 + 100) },
+          { exit: 0, stdout: sentDoc('th-2', T0 + 200) }
+        ],
+        wait: [
+          { exit: 0, stdout: waitDoc('th-1', [botText('m1', T0 + 5, '第一次回复')]) },
+          { exit: 0, stdout: waitDoc('th-1', [botText('m2', T0 + 105, '同一话题的回复')]) },
+          { exit: 0, stdout: waitDoc('th-2', [botText('m3', T0 + 205, '新对话的回复')]) }
+        ]
+      },
+      { bot: BOT_ID }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('第一次回复')), 'first reply')
+    assert.deepEqual(Object.keys(await storedLinks(h.dir)), ['omt_om_1'], 'saved under the thread the reply opened')
+
+    // Same thread, different root_id, no @mention: still the same conversation.
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '追问', rootId: 'om_other', threadId: 'omt_om_1' })
+    await until(() => h.patches().some((p) => p.includes('同一话题的回复')), 'reply in the same thread')
+
+    // A quote reply in the plain group (root_id, no thread_id) is not part of that topic.
+    await h.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '另一件事', rootId: 'om_1', mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('新对话的回复')), 'reply to the quote')
+    assert.deepEqual(await sendTasks(h.fake), ['new', 'th-1', 'new'])
+    await h.stop()
+  })
+
+  it('a follow-up sent while the first message is still opening its conversation is queued, then continues it', async () => {
+    const h = await harness(
+      {
+        send: [
+          { exit: 0, stdout: sentDoc('th-1', T0), delayMs: 800 },
+          { exit: 0, stdout: sentDoc('th-1', T0 + 100) }
+        ],
+        wait: [
+          { exit: 0, stdout: waitDoc('th-1', [botText('m1', T0 + 5, '第一次回复')]) },
+          { exit: 0, stdout: waitDoc('th-1', [botText('m2', T0 + 105, '排队的追问也答了')]) }
+        ]
+      },
+      { bot: BOT_ID }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(() => h.replies().some((c) => c.url.includes('/om_1/reply')), 'processing card')
+    assert.deepEqual(await sendTasks(h.fake), [], 'the conversation is not open yet')
+
+    await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '再补一句', rootId: 'om_1', threadId: 'omt_om_1' })
+    await until(() => h.patches().some((p) => p.includes('排队的追问也答了')), 'queued follow-up answered')
+    assert.deepEqual(await sendTasks(h.fake), ['new', 'th-1'])
+    const sends = (await h.fake.calls()).filter((c) => c.args[0] === 'send')
+    assert.deepEqual(sends.map((c) => c.stdin), ['第一句', '再补一句'])
+    const queuedNote = h.replies().find((c) => c.url.includes('/om_2/reply') && JSON.stringify(c.data).includes('排队'))
+    assert.ok(queuedNote, 'the sender is told the follow-up is queued')
+    await h.stop()
+  })
+
+  it('when the topic link cannot be saved it says so and opens no second conversation until it is saved', async () => {
+    const h = await harness(
+      {
+        send: [
+          { exit: 0, stdout: sentDoc('th-1', T0) },
+          { exit: 0, stdout: sentDoc('th-1', T0 + 100) }
+        ],
+        wait: [
+          { exit: 0, stdout: waitDoc('th-1', [botText('m1', T0 + 5, '第一次回复')]) },
+          { exit: 0, stdout: waitDoc('th-1', [botText('m2', T0 + 105, '存好之后接上了')]) }
+        ]
+      },
+      { bot: BOT_ID }
+    )
+    await chmod(h.dir, 0o500)
+    try {
+      await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+      await until(() => h.patches().some((p) => p.includes('第一次回复')), 'first reply')
+      const first = h.patches().find((p) => p.includes('第一次回复'))!
+      assert.match(first, /没能存进状态文件/)
+      assert.match(first, /th-1/, 'the conversation id is shown for recovery')
+      assert.match(first, /template\W+red/, 'shown as an error card')
+      assert.match(h.lines.join('\n'), /Could not save topic omt_om_1 → th-1/)
+
+      await h.deliver({ messageId: 'om_2', senderOpenId: KINSO, text: '还在吗', threadId: 'omt_om_1', mentionBot: true })
+      await until(() => h.patches().some((p) => p.includes('先不发')), 'refused while unsaved')
+      assert.deepEqual(await sendTasks(h.fake), ['new'], 'no second conversation for the topic')
+    } finally {
+      await chmod(h.dir, 0o700)
+    }
+
+    await h.deliver({ messageId: 'om_3', senderOpenId: KINSO, text: '现在呢', threadId: 'omt_om_1' })
+    await until(() => h.patches().some((p) => p.includes('存好之后接上了')), 'continued after the save')
+    assert.deepEqual(await sendTasks(h.fake), ['new', 'th-1'])
+    assert.equal((await storedLinks(h.dir)).omt_om_1?.mausbotThreadId, 'th-1')
+    await h.stop()
+  })
+
+  it('a failing openmausbot command logs only its stage, exit code and error category', async () => {
+    const leak = '我的银行卡号 6222 0000 1111'
+    const h = await harness(
+      { send: [{ exit: 1, stdout: { error: `could not deliver: ${leak}` }, stderr: `Error while sending "${leak}"` }] },
+      { bot: BOT_ID }
+    )
+    await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: leak, mentionBot: true })
+    await until(() => h.patches().some((p) => p.includes('调用 MausBot 命令行出错')), 'CLI error card')
+    const log = h.lines.join('\n')
+    assert.match(log, /openmausbot send failed \(exit 1, cli-failed\)/)
+    assert.ok(!log.includes('6222'), log)
+    assert.ok(!log.includes('could not deliver') && !log.includes('Error while sending'), log)
+    await h.stop()
   })
 
   it('refuses to start when the default bot cannot be resolved, and releases the thread map', async () => {

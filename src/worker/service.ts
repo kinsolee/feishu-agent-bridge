@@ -81,8 +81,9 @@ export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}):
   const mausbot = deps.agent ? undefined : await openMausBot(config, deps, logs)
   const agent = deps.agent ?? mausbot!.agent
   const threads = mausbot?.threads
+  const knownTopic = mausbot ? (thread: string) => mausbot.agent.hasTopic(thread) : undefined
   try {
-    return await connect(env, deps, logs, credentials, config, agent, threads)
+    return await connect(env, deps, logs, credentials, config, agent, threads, knownTopic)
   } catch (err) {
     await threads?.close()
     throw err
@@ -96,7 +97,8 @@ async function connect(
   credentials: { appId: string; appSecret: string },
   config: BridgeConfig,
   agent: AgentResponder,
-  threads: ThreadMap | undefined
+  threads: ThreadMap | undefined,
+  knownTopic: ((thread: string) => boolean) | undefined
 ): Promise<RunningBridge> {
   const probe = deps.probe ?? testFeishuConnection
   let probed: TestConnectionResult
@@ -126,7 +128,7 @@ async function connect(
     agent,
     confirmBeforeSend: env.FEISHU_BRIDGE_CONFIRM === '1',
     botKey: credentials.appId,
-    ...(threads ? { knownTopic: (anchor: string) => threads.has(anchor) } : {})
+    ...(knownTopic ? { knownTopic } : {})
   })
   let reportFatal!: (reason: string) => void
   const fatal = new Promise<string>((resolve) => (reportFatal = resolve))

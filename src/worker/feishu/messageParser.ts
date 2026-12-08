@@ -19,7 +19,9 @@ export interface ParsedFeishuMessage {
   chatType: FeishuChatType
   /** Present when message belongs to a Feishu group topic / message thread (omt_...). */
   threadId?: string
-  /** Root message of the topic or reply chain this message belongs to. */
+  /** Feishu's own thread_id, in any chat type; the key of a topic. */
+  feishuThreadId?: string
+  /** Root message of the reply chain this message belongs to. */
   rootId?: string
   senderOpenId: string
   messageType: string
@@ -273,12 +275,14 @@ export function parseFeishuMessageEvent(
   const senderOpenId = event.sender?.sender_id?.open_id ?? ''
   const createTime = msg.create_time ? Number(msg.create_time) || Date.now() : Date.now()
   const rootId = msg.root_id?.trim()
+  const feishuThreadId = msg.thread_id?.trim()
 
   return {
     messageId: msg.message_id,
     chatId: msg.chat_id,
     chatType,
     ...(threadId ? { threadId } : {}),
+    ...(feishuThreadId ? { feishuThreadId } : {}),
     ...(rootId ? { rootId } : {}),
     senderOpenId,
     messageType,

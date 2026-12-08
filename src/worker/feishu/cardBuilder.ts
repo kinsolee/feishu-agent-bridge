@@ -377,30 +377,37 @@ export async function sendTextReply(
   return res?.data?.message_id
 }
 
+export interface SentMessageRef {
+  messageId?: string
+  /** Thread the message landed in (set when replying in a thread). */
+  threadId?: string
+}
+
 export async function sendCardReply(
   client: Lark.Client,
   params: { chatId: string; replyToMessageId?: string; replyInThread?: boolean; cardJson: string }
-): Promise<string | undefined> {
-  if (params.replyToMessageId) {
-    const res = await withFeishuRetry(() =>
-      client.im.v1.message.reply({
-        path: { message_id: params.replyToMessageId! },
-        data: {
-          msg_type: 'interactive',
-          content: params.cardJson,
-          ...(params.replyInThread ? { reply_in_thread: true } : {})
-        }
-      })
-    )
-    return res?.data?.message_id
+): Promise<SentMessageRef> {
+  const res = params.replyToMessageId
+    ? await withFeishuRetry(() =>
+        client.im.v1.message.reply({
+          path: { message_id: params.replyToMessageId! },
+          data: {
+            msg_type: 'interactive',
+            content: params.cardJson,
+            ...(params.replyInThread ? { reply_in_thread: true } : {})
+          }
+        })
+      )
+    : await withFeishuRetry(() =>
+        client.im.v1.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: { receive_id: params.chatId, msg_type: 'interactive', content: params.cardJson }
+        })
+      )
+  return {
+    ...(res?.data?.message_id ? { messageId: res.data.message_id } : {}),
+    ...(res?.data?.thread_id ? { threadId: res.data.thread_id } : {})
   }
-  const res = await withFeishuRetry(() =>
-    client.im.v1.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: { receive_id: params.chatId, msg_type: 'interactive', content: params.cardJson }
-    })
-  )
-  return res?.data?.message_id
 }
 
 export async function patchCardMessage(
@@ -611,12 +618,12 @@ export class StreamingCardSession {
           type: 'card',
           data: { card_id: createdCardId }
         })
-        this.messageId = await sendCardReply(this.client, {
+        this.messageId = (await sendCardReply(this.client, {
           chatId: params.chatId,
           replyToMessageId: params.replyToMessageId,
           replyInThread: params.replyInThread,
           cardJson: refContent
-        })
+        })).messageId
         return this.messageId
       }
     } catch (err) {
@@ -637,12 +644,12 @@ export class StreamingCardSession {
       mergedCount: params.mergedCount,
       stopContext
     })
-    this.messageId = await sendCardReply(this.client, {
+    this.messageId = (await sendCardReply(this.client, {
       chatId: params.chatId,
       replyToMessageId: params.replyToMessageId,
       replyInThread: params.replyInThread,
       cardJson: fallbackJson
-    })
+    })).messageId
     return this.messageId
   }
 
