@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template only: replace every __PLACEHOLDER__ before use. This repository never
+  installs or loads it. No credentials belong in this file.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.feishu-bridge</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__REPO_DIR__/examples/start-with-op.sh</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO_DIR__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd starts with a minimal PATH: include the folders holding node, op and openmausbot. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>FEISHU_BRIDGE_OP_ENVIRONMENT</key>
+    <string>__OP_ENVIRONMENT_ID__</string>
+    <key>OP_SERVICE_ACCOUNT_TOKEN_FILE</key>
+    <string>__HOME__/.feishu-bridge/op-token</string>
+    <key>FEISHU_BRIDGE_CONFIG</key>
+    <string>__HOME__/.feishu-bridge/config.json</string>
+  </dict>
+
+  <!-- Loading this job (launchctl bootstrap, or logging in) starts the bridge immediately. -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Exit 0 (stopped by SIGINT/SIGTERM) stays down; any non-zero exit (startup failed, connection lost) restarts. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <!-- Launch throttle: launchd starts the job at most once every 30 seconds. A restart is not
+       delayed by a fixed 30 s; it waits only until 30 s have passed since the previous launch. -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/feishu-bridge.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/feishu-bridge.log</string>
+</dict>
+</plist>

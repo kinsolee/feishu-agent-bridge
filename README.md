@@ -1,117 +1,117 @@
-![Feishu Agent Bridge：飞书发任务，Orca 工作区执行，飞书流式卡片回复](assets/cover.webp)
+# Feishu Agent Bridge（飞书 → MausBot 桥接服务）
 
-# Feishu Agent Bridge（飞书智能体桥接）
+一个本机常驻的小服务：通过飞书官方 `WSClient` 长连接收消息，转给 MausBot（调用本机 `openmausbot` 命令行），再把回复发回同一个飞书话题。不需要公网服务器或内网穿透。
 
-> **本分支正在改造为接入 MausBot 的独立服务，Orca 插件（面板、`orca plugin` 安装与构建）已移除。** 下文的 Orca 安装和使用说明已经过时，新的配置与启动说明会在后续改造中替换本页。
+## 工作方式
 
-将 **飞书（Feishu）/ Lark** 机器人通过官方 `WSClient` 长连接接入本机 **Orca Coding Agent**（`Claude Code`、`Codex CLI`、`Pi`、`Gemini CLI`），无需公网服务器或内网穿透。
+1. 允许名单里的人在群里 @机器人（或私聊机器人）发一条消息。
+2. 服务先在原消息下的话题里发一张「处理中」卡片，同时把消息发给 MausBot 的一个**新对话**（`openmausbot send <bot> - --task new`），等它处理完（`openmausbot wait`）后，把回复**更新到这张卡片上**。
+3. 之后在**同一个飞书话题**里回复，会接着同一个 MausBot 对话（`--task <对话 ID>`）。话题以飞书返回的话题号（`thread_id`）为准；话题号和对话的对应关系存在本地文件里，服务重启后照样接得上。
+   - 不在话题里的消息算新的开头：普通群里的引用回复（没有话题）、私聊里话题外的新消息，都会另开一个对话，群里仍需 @机器人。
+   - 同一个话题里上一条还没处理完（包括新对话还在建立）时，新消息会排队，回一句「已排队」，等上一条结束后按顺序接着发给同一个对话，不会另开对话。队列只存在当前进程里，不写盘：服务正常停止（SIGTERM/SIGINT，包括重启）时，还没发出的每条排队消息不会再发给 MausBot，服务会尝试在原话题发送提示「桥正在停止（重启），这条没有送到 MausBot，请稍后重发」，需要发送者重发；进程被强杀或崩溃时来不及提示，排队消息会直接丢失。
+   - 话题和对话的对应没能写进状态文件（比如 `stateFile` 所在目录不能写入）时，卡片会报错并写明对话 ID；在存好之前，这个话题里的新消息不会发给 MausBot，也不会另开对话。修好目录权限后在话题里再发一条即可接上。
+   - 第一条消息发送结果不明时，会在原话题提示待核对，不会另开新对话。
+4. MausBot 需要有人批准时，服务回复「请到 MausBot 里批准」，**不会替任何人批准**；批准后回到话题里接着说即可。
+5. 命令行出错（没登录、bot 名不对、找不到 `openmausbot`）时，卡片上会写明是哪一步、退出码和排查方向。日志只记命令阶段、退出码和错误类别，不记命令输出和消息内容。
+6. 发起人可以点卡片上的「停止」：服务**不再等这条回复**（卡片显示「已停止等待回复」），但 MausBot 里的任务可能还在继续，结果可以到 MausBot 里查看。
+7. 不在允许名单里的人发的消息一律忽略，不回复。允许名单为空时，谁的消息都不回。
 
-## 安装
+## 准备
+
+- Node.js 22+ 和 npm。
+- 本机装好并登录 `openmausbot` 命令行（`openmausbot bots` 能列出你的 bot）。
+- 一个飞书开放平台（或国际版 Lark）的企业自建应用：
+  1. 「应用能力」开启 **机器人**。
+  2. 「权限管理」开通 `im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`。想在群的话题里不 @ 也能续聊，再开通 `im:message.group_msg`（权限名「获取群组中所有消息」）；不开的话，话题里每条也要 @机器人。
+  3. 「事件与回调 → 事件配置」选择 **使用长连接接收事件**，添加 `im.message.receive_v1`。用确认模式或「停止」按钮时，在「回调配置」选择长连接并添加 `card.action.trigger`。
+  4. 创建版本并发布。
+- 1Password CLI（`op`），以及一个名为 `feishu-bridge` 的 1Password Environment，里面放两个变量：`FEISHU_APP_ID`、`FEISHU_APP_SECRET`。
+
+## 配置
+
+凭据**只从环境变量**读取：`FEISHU_APP_ID`、`FEISHU_APP_SECRET`。配置文件里如果出现 `appId`、`appSecret` 等凭据字段，服务会拒绝启动。
+
+其余设置放在配置文件里，默认路径 `~/.feishu-bridge/config.json`，可用环境变量 `FEISHU_BRIDGE_CONFIG` 指定别的路径。从示例开始：
 
 ```sh
-orca plugin install evanbiz08/feishu-agent-bridge
+mkdir -p ~/.feishu-bridge
+cp examples/config.example.json ~/.feishu-bridge/config.json
 ```
 
-这是在本机执行代码的社区插件。请先审阅代码和 Orca 的权限摘要，再按 Orca 打印的指纹确认安装。仅允许信任的用户使用，建议绑定专用工作区；把群加入白名单等于允许群成员发起任务。
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `bot` | `""` | 回复用的 MausBot bot 名称或 ID。留空表示**幕僚长**（启动时用 `openmausbot bots` 找到标记为 Chief of Staff 的 bot）。换别的 bot 就填它的名称或 ID。 |
+| `allowedOpenIds` | `[]` | 允许和机器人说话的飞书 `open_id` 列表。示例里是空的占位：**为空时谁的消息都不回**，启动日志会警告。`open_id` 可在飞书开放平台的 API 调试台用这个应用查询。 |
+| `openmausbotPath` | `"openmausbot"` | `openmausbot` 可执行文件，填命令名（从 `PATH` 找）或完整路径。 |
+| `waitTimeout` | `"30m"` | 每条消息最多等 MausBot 多久（`openmausbot wait --timeout`）。超时会提示去 MausBot 里看结果。 |
+| `stateFile` | `"~/.feishu-bridge/threads.json"` | 话题 ↔ MausBot 对话的对应表。同一个文件同时只能被一个服务使用。 |
+| `domain` | `"feishu"` | `feishu`（飞书）或 `lark`（国际版）。 |
 
-## 从源码构建
+可选环境变量：`FEISHU_BRIDGE_CONFIRM=1` 时，每条消息先发一张确认卡，发起人点「确认」后才转给 MausBot。
 
-需要 Node.js 22+、npm 和 Orca CLI。在仓库根目录运行：
+### 从旧版环境变量迁移
+
+旧版用环境变量的两项设置，服务**已不再读取**，要搬进配置文件：
+
+| 旧环境变量 | 配置文件字段 | 例子 |
+|---|---|---|
+| `FEISHU_BRIDGE_ALLOWED_OPEN_IDS=ou_a,ou_b`（逗号分隔） | `allowedOpenIds` | `"allowedOpenIds": ["ou_a", "ou_b"]` |
+| `FEISHU_DOMAIN=lark` | `domain` | `"domain": "lark"`（不写就是 `"feishu"`） |
+
+搬好后把这两个旧变量从启动环境（shell 配置、plist 等）里删掉，免得以为还在生效。允许名单只按配置文件算：没搬过去的话，配置里的 `allowedOpenIds` 为空，谁的消息都不回。
+
+## 启动
+
+先构建：
 
 ```sh
 npm ci
-orca plugin types .
-npm run typecheck
 npm run build
-orca plugin validate .
 ```
 
----
+再设置 `feishu-bridge` 这个 Environment 的 ID（在 1Password 应用的 Developer → View Environments 里复制，替换单引号里的文字，**保留单引号**），然后启动：
 
-## 快速使用指南（在 Orca 中如何打开）
+```sh
+export FEISHU_BRIDGE_OP_ENVIRONMENT='粘贴 Environment ID'
+examples/start-with-op.sh
+```
 
-启用本插件后，请先在 Orca 左侧**打开或进入任意一个会话 / 工作区（Workspace）**，然后任选以下两种方式打开配置界面：
+`examples/start-with-op.sh` 用 `op run --environment` 把两个飞书凭据注入到服务进程的环境变量里，不落盘、不打印。凭据只认这个 Environment：脚本会先清掉当前 shell 里已有的 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`，Environment 里缺哪项，服务就报缺哪项并拒绝启动，不会用上旧应用的凭据。
 
-### 方式 A：在中间/左侧主工作区标签页宽屏打开（推荐）
-1. 进入任意一个工作区后，点击主编辑区顶部标签栏的 **`+` 号按钮**；
-2. 在下拉菜单中点击 **`Feishu Agent Bridge`**（或按 `Cmd/Ctrl + Shift + P` 搜索 `Feishu Agent Bridge`），即可以独立宽屏主标签页打开完整控制台。
+不用 1Password 时，自己导出这两个环境变量后运行 `npm start` 也可以。
 
-### 方式 B：在右侧常驻边栏打开
-1. 进入任意一个工作区后，点击窗口右上角的 **「展开右侧边栏布局」** 按钮；
-2. 在右侧工具栏顶部图标栏中，点击 **机器人图标（`Feishu Bridge`）** 即可打开面板。
+启动成功会打印 `Started for bot …`。退出码：启动失败或飞书连接彻底断开时为 1；收到 SIGINT/SIGTERM 正常停止时为 0。
 
-> *关于最左侧工作区列表栏（Worktree Sidebar）的说明*：Orca 当前插件规范（Host API 1.10）中，`contributes.sidebarCards` 仍为预留字段（必须为空数组），暂未开放第三方插件挂载到最左侧会话树列表；因此本插件同时提供了 **主编辑区标签页（Main Tab）** 与 **右侧边栏面板（Right Sidebar）** 两种入口。
+## 开机自启（launchd，可选）
 
----
+仓库里只放了模板 `examples/feishu-bridge.plist.example`，不会自动安装。**是否安装由 Kinso 决定**；本仓库和代为干活的 agent 都不会自行安装或加载它。
 
-## 接入飞书机器人的两种方式
+模板的行为（加载前先看清）：
 
-首次使用时点击 **「接入第一个机器人」**；已有机器人时点击列表旁的 **「+」**：
+- **加载即启动**：模板设了 `RunAtLoad`，`launchctl bootstrap` 加载的那一刻服务就会启动并连上飞书，之后每次登录也会自动启动。
+- **非零退出会被重启**：`KeepAlive` 里 `SuccessfulExit=false`，启动失败、飞书连接断开等非零退出都会被 launchd 重新拉起；收到 SIGINT/SIGTERM 正常停止（退出码 0）不重启。
+- **30 秒是启动节流间隔**（`ThrottleInterval`）：launchd 两次启动之间至少隔 30 秒。不是「退出后固定等 30 秒」：上次启动已超过 30 秒就会立即重启，刚启动就失败的会等到满 30 秒再拉起。启动失败的配置会这样每 30 秒左右重试一次，直到修好或卸载。
 
-### 1. 扫码 / 浏览器一键授权（推荐，零手动配置）
-- 基于飞书官方 SDK `Lark.registerApp` 设备授权流，在弹窗中直接生成二维码与授权链接。
-- 使用**手机飞书 / Lark 扫码**，或点击 **「在浏览器中打开授权页」** 一键确认：
-  - 自动创建机器人应用并开启 **机器人能力**；
-  - 自动开通消息读写权限、订阅 `im.message.receive_v1` 长连接事件与 `card.action.trigger` 卡片回调；
-  - 自动拉取 `App ID`、`App Secret`、机器人头像，并自动将扫码人的 `open_id` 加入白名单与管理员列表。
+决定安装时：
 
-### 2. 手动输入已有应用凭证
-若已有飞书开放平台企业自建应用，可按以下 5 步检查配置后填入 `App ID` 与 `App Secret`：
-1. 登录 [飞书开放平台](https://open.feishu.cn/app)（或国际版 [Lark 开放平台](https://open.larksuite.com/app)）创建企业自建应用，并在「应用能力」开启 **机器人**。
-2. 在「权限管理」开通：`im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`。
-3. 在「事件与回调 → 事件配置」选择 **使用长连接接收事件（WebSocket）**，添加 `im.message.receive_v1`。
-4. （可选，用于“需确认模式”审批卡片）在「回调配置」选择 **长连接** 并添加 `card.action.trigger`。
-5. 在「版本管理与发布」创建版本并发布。
+1. 复制到 `~/Library/LaunchAgents/local.feishu-bridge.plist`，把 `__REPO_DIR__`、`__HOME__`、`__OP_ENVIRONMENT_ID__` 换成实际值，按需调整 `PATH`（要能找到 `node`、`op`、`openmausbot`）。
+2. 后台进程没法让 1Password 应用弹窗解锁，需要一个只能读 `feishu-bridge` Environment 的服务账号：把它的令牌存进 `~/.feishu-bridge/op-token` 并 `chmod 600`。令牌不要写进 plist 或仓库。
+3. 用 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.feishu-bridge.plist` 加载（**会立即启动**）；日志在 `~/Library/Logs/feishu-bridge.log`。
+4. 停止当前会话里的服务：`launchctl bootout gui/$(id -u)/local.feishu-bridge`。这只卸下当前登录会话里的服务，plist 还在 `~/Library/LaunchAgents/`，下次登录会再启动。
+5. 彻底卸载：先做第 4 步，再把 `~/Library/LaunchAgents/local.feishu-bridge.plist` 移走或删掉（例如 `rm ~/Library/LaunchAgents/local.feishu-bridge.plist`），之后登录不会再启动。
 
-**最近聊天上下文**：在「高级 / 开发者功能」可为每个机器人单独设置群聊或话题的历史消息拉取条数（1–50，默认 50）。需要飞书消息列表权限；只将过滤、截断后的近期内容作为上下文，不影响私聊和会话保留轮数。
+## 开发
 
----
+```sh
+npm run typecheck
+npm test        # 全部离线：假飞书事件 + 假 openmausbot，不连真实飞书
+npm run build   # 生成 dist/feishu-bridge.mjs
+```
 
-## 核心特性
+## 隐私与数据流向
 
-- **多机器人独立运行**：每个机器人拥有独立的飞书长连接、规则模板、绑定工作区、并发上限与启停开关。
-- **机器人头像**：从飞书返回的头像地址读取并缓存图片，无需面板连接外部图床。
-- **显式工作区绑定**：在面板中选择具体的 Orca 工作区（worktree 或 folder workspace），按工作区 ID 精确执行；多个工作区共享同一目录时也不会串。默认直接复用该工作区创建时的 Agent 与默认模型。
-- **确认与过程展示**：执行确认卡改为 Agent/工作区字段 + 任务引用 + 明确按钮；每轮只有最后一条 Assistant 消息作为正文，之前的思考/看图/中间消息进入可折叠的「执行过程」面板。
-- **三种回复形态**：交互卡片（支持 CardKit 2.0 流式与群聊快捷按钮）、Markdown 富文本气泡、纯文本气泡。
-- **AI 生成快捷追问**：模型根据本轮内容决定是否生成 2–3 条简短追问；没有合适内容就不显示，不会每轮都塞同一组。
-- **处理中表情**：可开关；任务开始时在用户原消息上贴 `OnIt`，成功、失败或停止后自动移除。
-- **配置持久化**：机器人配置除写入 Orca 插件存储外，还会以 0600 权限镜像到 `~/.feishu-agent-bridge/bots.json`，避免 Orca 更新或 dev/安装切换导致插件存储命名空间变化后机器人消失。
-- **上下文分层**：角色 / System Prompt / 业务上下文只在会话首次同步时注入一次；大量业务上下文建议放进「上下文 / 规范目录」，Agent 按需读取目录内的 `AGENTS.md`、`CLAUDE.md` 或 `.feishu-rules.md`，不会每轮重复塞入上下文窗口。每轮只保留一行极简飞书协议。所有系统注入块都用 `[FEISHU_BRIDGE]`、`[BOT_ROLE_AND_RULES]`、`[BUSINESS_CONTEXT]`、`[STRICT_READ_ONLY_MODE]` 这类方括号边界包起来，用户自己的消息保持原样，模型更容易区分指令与用户内容。
-- **统一 Agent 适配层**：自动检测本机已安装的 Coding Agent，所有执行都通过 Orca 工作区会话完成。
-- **会话记忆与内置指令**：按私聊/群聊/群话题持久化上下文，支持 `/new`、`/stop`、`/start`。
-- **任务超时**：默认 600 秒（10 分钟），面板可调 10–3600 秒；旧版 120 秒默认值会自动迁移到 600 秒，超时回复会提示当前限制。
-- **三档安全控制**：默认开启白名单与群聊 `@` 触发；“只读”仅向 Agent 提供提示，不强制文件系统只读；确认卡仅批准整次任务（请求者或管理员均可批准），不逐条审批命令。自动执行不等待确认。
+- 飞书/Lark 处理消息和卡片；消息正文交给你本机的 `openmausbot`，由 MausBot 和它用到的模型提供商处理。
+- 服务自己只写一个文件：话题 ↔ 对话的对应表（`stateFile`），里面没有消息内容。
+- 日志会过滤 App Secret；不要把凭据写进配置文件、仓库或日志。
 
----
-
-## 新开或续聊 Orca 会话
-
-默认第二条消息续聊第一条打开的 Orca 会话，无需指定 ID。若要另起对话，在飞书发送 `/new`：下一条消息新开 Orca 会话，保留工作区 / Agent / 模型设置，不删除原 Orca 会话。`/start` 显示当前绑定与就绪状态。
-
-在插件 **会话记录** 页，可为某个私聊或群聊选择「下条消息新开会话」或「选择已有 Orca Chat」。只有当前绑定工作区、相同 Agent、空闲且未绑定到其他飞书对话的 Chat 可选；不会恢复已关闭的历史会话。绑定到群聊后，该会话的后续回复会发到群里，请确认上下文适合共享。
-
-任务运行或等待确认时不能切换。续聊时会短暂出现一个 `Feishu Bridge · relay` 终端，这是插件自己的 Orca 发件端，发送后自动关闭。不将飞书消息键入裸终端，也不会调用独立的 Agent CLI。Windows 上由 PowerShell 完成发送。
-
----
-
-## 权限声明（Capabilities）
-
-| 权限 | 用途说明 |
-|---|---|
-| `storage:own` | 在插件私有目录保存机器人非敏感配置、规则、会话上下文与统计数据。 |
-| `secrets:own` | 将 `App Secret`、`Verification Token`、`Encrypt Key` 交给 Orca 凭据存储，不随项目提交；具体保护方式由宿主决定。 |
-| `notifications:show` | 当飞书连接断开、凭证失效或 Agent 任务异常时发送桌面通知。 |
-| `workspace:read` | 读取当前 Orca 工作区列表与焦点路径，方便一键绑定 Agent 工作目录。 |
-
----
-
-## 隐私与合规声明
-
-- **完全免费开源**：无付费墙、无 License 校验。
-- **零遥测与零追踪**：不收集任何用户行为或统计数据。
-- **数据流向**：飞书/Lark 处理消息和卡片；Orca 将任务交给你配置的 Agent。模型提供商、工具或 MCP 服务可能收到提示词、代码和上下文。对话历史保存在本机 Orca 和插件存储；不要把敏感会话绑定到群聊。
-
-本项目以 MIT 许可发布。Orca、飞书和 Lark 的名称及标识属于各自权利人；本项目不是官方插件。
-
-开发与集成架构详见 [docs/AGENT_INTEGRATION.md](./docs/AGENT_INTEGRATION.md)。
+本项目以 MIT 许可发布。飞书和 Lark 的名称及标识属于各自权利人；本项目不是它们的官方产品。
