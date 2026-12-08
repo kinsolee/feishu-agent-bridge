@@ -615,6 +615,54 @@ describe('startup readiness and terminal errors', () => {
     assert.deepEqual(second.codes, [0])
     assert.equal(ws2.sockets[0]!.closed, true)
   })
+
+  it('a stop signal before Feishu connects closes the socket and exits 0 without Started', async () => {
+    const { logs, lines } = captureLogs()
+    let connecting = false
+    const ws = createFakeWsFactory({ afterStart: () => (connecting = true) })
+    const { io, codes, errors, signals } = captureIo()
+    const run = runService(env, {
+      logs,
+      probe,
+      createConnection: (opts) => {
+        assert.ok(signals.SIGINT && signals.SIGTERM, 'signal handlers are registered before connecting')
+        return new FeishuConnection({ ...opts, createWsClient: ws.factory })
+      }
+    }, io)
+    await eventually(() => connecting, 'socket connecting')
+    assert.deepEqual(codes, [])
+    signals.SIGTERM!()
+    await run
+    assert.deepEqual(codes, [0])
+    assert.equal(ws.sockets[0]!.closed, true)
+    assert.deepEqual(errors, ['[feishu-bridge] SIGTERM received, stopping.'])
+    const output = [...lines, ...errors].join('\n')
+    assert.doesNotMatch(output, /Started/)
+    assert.ok(!output.includes(FAKE_SECRET))
+  })
+
+  it('a stop signal during the identity probe exits 0 and never opens a socket', async () => {
+    let probing!: () => void
+    const probeStarted = new Promise<void>((r) => (probing = r))
+    let answer!: () => void
+    const probeAnswer = new Promise<void>((r) => (answer = r))
+    const { io, codes, errors, signals } = captureIo()
+    const run = runService(env, {
+      logs: captureLogs().logs,
+      probe: async () => {
+        probing()
+        await probeAnswer
+        return { ok: true, botOpenId: BOT_OPEN_ID }
+      },
+      createConnection: () => assert.fail('must not connect after a stop signal')
+    }, io)
+    await probeStarted
+    signals.SIGINT!()
+    answer()
+    await run
+    assert.deepEqual(codes, [0])
+    assert.deepEqual(errors, ['[feishu-bridge] SIGINT received, stopping.'])
+  })
 })
 
 describe('testFeishuConnection', () => {

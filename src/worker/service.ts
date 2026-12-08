@@ -38,6 +38,8 @@ export interface StartDeps {
   agent?: AgentResponder
   probe?: typeof testFeishuConnection
   createConnection?: (opts: FeishuConnectionOptions) => Pick<FeishuConnection, 'start' | 'stop'>
+  /** Aborting it while starting closes the connection and rejects with a StartupError. */
+  signal?: AbortSignal
 }
 
 export interface RunningBridge {
@@ -70,6 +72,7 @@ export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}):
       `Could not read the bot's identity from Feishu: ${logs.sanitize(probed.error ?? 'no bot open_id returned')}`
     )
   }
+  if (deps.signal?.aborted) throw new StartupError('Stopped before connecting to Feishu.')
 
   if (settings.allowedOpenIds.length === 0) {
     logs.warn('bridge', 'FEISHU_BRIDGE_ALLOWED_OPEN_IDS is empty: every message will be ignored.')
@@ -97,12 +100,17 @@ export async function startBridge(env: NodeJS.ProcessEnv, deps: StartDeps = {}):
     }
   }
   const connection = deps.createConnection ? deps.createConnection(connOpts) : new FeishuConnection(connOpts)
+  deps.signal?.addEventListener('abort', () => connection.stop(), { once: true })
   try {
     await connection.start()
   } catch (err) {
     connection.stop()
     const reason = err instanceof Error ? err.message : String(err)
     throw new StartupError(logs.sanitize(reason))
+  }
+  if (deps.signal?.aborted) {
+    connection.stop()
+    throw new StartupError('Stopped before startup finished.')
   }
   logs.info('bridge', `Started for bot ${probed.botOpenId}; ${settings.allowedOpenIds.length} allowed sender(s).`)
   return { service, botOpenId: probed.botOpenId, fatal, stop: () => connection.stop() }
@@ -116,30 +124,37 @@ export interface ProcessIo {
 
 /**
  * The process lifecycle behind `npm start`: exit 1 if startup fails or the
- * connection later ends for good, so launchd sees a failure; exit 0 on a signal.
+ * connection later ends for good, so launchd sees a failure; exit 0 on a signal,
+ * including one that arrives while still connecting.
  */
 export async function runService(env: NodeJS.ProcessEnv, deps: StartDeps, io: ProcessIo): Promise<void> {
-  let bridge: RunningBridge
-  try {
-    bridge = await startBridge(env, deps)
-  } catch (err) {
-    if (err instanceof StartupError) {
-      io.error(`[feishu-bridge] ${err.message}`)
-    } else {
-      io.error(`[feishu-bridge] Unexpected startup error (${err instanceof Error ? err.name : typeof err}).`)
-    }
-    io.exit(1)
-    return
-  }
+  const stopping = new AbortController()
+  let bridge: RunningBridge | undefined
   let done = false
   const finish = (code: number, line: string) => {
     if (done) return
     done = true
     io.error(line)
-    bridge.stop()
+    bridge?.stop()
     io.exit(code)
   }
-  io.onSignal('SIGINT', () => finish(0, '[feishu-bridge] SIGINT received, stopping.'))
-  io.onSignal('SIGTERM', () => finish(0, '[feishu-bridge] SIGTERM received, stopping.'))
+  const onStop = (signal: 'SIGINT' | 'SIGTERM') => () => {
+    stopping.abort()
+    finish(0, `[feishu-bridge] ${signal} received, stopping.`)
+  }
+  io.onSignal('SIGINT', onStop('SIGINT'))
+  io.onSignal('SIGTERM', onStop('SIGTERM'))
+  try {
+    bridge = await startBridge(env, { ...deps, signal: stopping.signal })
+  } catch (err) {
+    if (done) return
+    finish(
+      1,
+      err instanceof StartupError
+        ? `[feishu-bridge] ${err.message}`
+        : `[feishu-bridge] Unexpected startup error (${err instanceof Error ? err.name : typeof err}).`
+    )
+    return
+  }
   void bridge.fatal.then((reason) => finish(1, `[feishu-bridge] Feishu connection ended: ${reason}`))
 }
