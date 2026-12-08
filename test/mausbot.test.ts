@@ -309,6 +309,60 @@ describe('ThreadMap', () => {
     await assert.rejects(stat(`${file}.lock`), { code: 'ENOENT' })
   })
 
+  it('does not remove the lock of an instance that restarted while a slower one re-checked (review replay)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-race3-'))
+    const file = path.join(dir, 'threads.json')
+    const dead = spawnSync(process.execPath, ['-e', '']).pid
+    await writeFile(`${file}.lock`, JSON.stringify({ pid: dead, token: 'old' }), 'utf8')
+
+    let seenStale!: () => void
+    const bSawStale = new Promise<void>((r) => (seenStale = r))
+    let resumeStale!: () => void
+    const bResumeStale = new Promise<void>((r) => (resumeStale = r))
+    let rechecked!: () => void
+    const bRechecked = new Promise<void>((r) => (rechecked = r))
+    let resumeRecheck!: () => void
+    const bResumeRecheck = new Promise<void>((r) => (resumeRecheck = r))
+    const b = new ThreadMap(file, {
+      onStaleLock: async () => {
+        seenStale()
+        await bResumeStale
+      },
+      onStaleLockRechecked: async () => {
+        rechecked()
+        await bResumeRecheck
+      }
+    })
+    const bLoad = b.load()
+    await bSawStale
+
+    // A takes over the stale lock, writes, and shuts down: the lock is gone.
+    const a = new ThreadMap(file)
+    await a.load()
+    await a.set('om_a', 'th-a', 'oc_1')
+    await a.close()
+
+    // B re-checks under the marker and finds no lock at all.
+    resumeStale()
+    await bRechecked
+
+    // A restarts at once and takes the free lock before B continues.
+    const a2 = new ThreadMap(file)
+    await a2.load()
+    await a2.set('om_b', 'th-b', 'oc_1')
+
+    resumeRecheck()
+    await assert.rejects(bLoad, ThreadMapLockedError)
+    await assert.rejects(b.set('om_x', 'th-x', 'oc_1'), ThreadMapError)
+
+    await a2.set('om_c', 'th-c', 'oc_1')
+    const links = JSON.parse(await readFile(file, 'utf8')).links
+    assert.deepEqual(Object.keys(links).sort(), ['om_a', 'om_b', 'om_c'])
+    await assert.rejects(stat(`${file}.lock.takeover`), { code: 'ENOENT' })
+    await a2.close()
+    await assert.rejects(stat(`${file}.lock`), { code: 'ENOENT' })
+  })
+
   it('refuses to start while a takeover marker is left behind, and says how to clear it', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'threadmap-marker-'))
     const file = path.join(dir, 'threads.json')

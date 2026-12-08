@@ -22,6 +22,8 @@ interface LockOwner {
 export interface ThreadMapOptions {
   /** Test hook: runs after a stale lock is seen and before it is taken over. */
   onStaleLock?: () => Promise<void>
+  /** Test hook: runs after the takeover re-check and before the lock is replaced. */
+  onStaleLockRechecked?: () => Promise<void>
 }
 
 export class ThreadMapError extends Error {}
@@ -193,13 +195,21 @@ export class ThreadMap {
     }
   }
 
-  private async assertLockStale(): Promise<void> {
-    const current = parseOwner(await readFile(this.lockFile, 'utf8').catch(() => ''))
+  /** Throws if a live process holds the lock; returns whether a (stale) lock file exists. */
+  private async assertLockStale(): Promise<boolean> {
+    let text = ''
+    try {
+      text = await readFile(this.lockFile, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+    }
+    const current = parseOwner(text)
     if (current && processAlive(current.pid)) {
       throw new ThreadMapLockedError(
         `Another bridge (pid ${current.pid}) is using ${this.file}; stop it first or set a different "stateFile".`
       )
     }
+    return true
   }
 
   /**
@@ -218,10 +228,15 @@ export class ThreadMap {
       )
     }
     try {
-      await this.assertLockStale()
-      await unlink(this.lockFile).catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== 'ENOENT') throw err
-      })
+      const stalePresent = await this.assertLockStale()
+      await this.options.onStaleLockRechecked?.()
+      // A missing lock may be re-created by a fresh start at any moment, so only
+      // a stale lock seen under the marker is removed; otherwise just try to link.
+      if (stalePresent) {
+        await unlink(this.lockFile).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== 'ENOENT') throw err
+        })
+      }
       if (!(await this.linkLock(tmp))) {
         throw new ThreadMapLockedError(`Another bridge took the lock for ${this.file} first; stop it first or set a different "stateFile".`)
       }
