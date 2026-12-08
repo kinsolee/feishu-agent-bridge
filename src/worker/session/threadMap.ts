@@ -33,6 +33,8 @@ export interface ThreadMapOptions {
   onStaleLock?: () => Promise<void>
   /** Test hook: runs after the takeover re-check and before the lock is replaced. */
   onStaleLockRechecked?: () => Promise<void>
+  /** Test hook: runs before each write of the state file. */
+  beforeWrite?: () => Promise<void>
 }
 
 export class ThreadMapError extends Error {}
@@ -314,6 +316,7 @@ export class ThreadMap {
       if (!owner || !(await this.lockHeldBy(owner))) {
         throw new ThreadMapLockedError(`Lost the lock for ${this.file}; not writing.`)
       }
+      await this.options.beforeWrite?.()
       const tmp = `${this.file}.${owner.token}.tmp`
       await writeFile(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
       await rename(tmp, this.file)

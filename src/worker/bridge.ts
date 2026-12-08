@@ -7,7 +7,8 @@ import {
   patchCardMessage,
   sendCardReply,
   sendMarkdownBubbleReply,
-  sendTextReply
+  sendTextReply,
+  type SentMessageRef
 } from './feishu/cardBuilder'
 import type { CardActionPayload, CardActionResponse } from './feishu/connection'
 import type { ParsedFeishuMessage } from './feishu/messageParser'
@@ -96,6 +97,8 @@ interface PendingConfirm {
 const CONFIRM_TTL_MS = 30 * 60_000
 const STOPPED_BODY = '已停止等待回复。MausBot 里的任务可能还在继续，结果可以到 MausBot 里查看。'
 const SHUTDOWN_NOTICE = '桥正在停止（重启），这条没有送到 MausBot，请稍后重发。'
+/** How long a stop waits for the card update before sending the hint as text instead. */
+const SHUTDOWN_CARD_UPDATE_MS = 3_000
 const SHUTDOWN_UNANSWERED_BODY =
   '桥正在停止（重启），没等到 MausBot 的回复。这条可能已经送到 MausBot，请先到 MausBot 查看；没有的话请稍后重发。'
 
@@ -326,11 +329,27 @@ export class BridgeService {
           ...(ctx.voiceTranscript ? { voiceTranscript: ctx.voiceTranscript } : {}),
           ...(status === 'streaming' ? { stopContext: { botId: this.botKey, sessionKey: ctx.taskKey } } : {})
         })
-      const sent = await sendCardReply(client, {
+      // A card that fails to send is replaced by a plain reply at the end, so it never blocks the answer.
+      const cardSent = sendCardReply(client, {
         chatId: ctx.chatId,
         ...(ctx.replyToMessageId ? { replyToMessageId: ctx.replyToMessageId, replyInThread: true } : {}),
         cardJson: card('streaming', '处理中…')
+      }).catch((err): SentMessageRef => {
+        logs.error('bridge', `Could not send the reply card for ${ctx.taskKey}: ${logs.sanitize(String(err))}`)
+        return {}
       })
+      await Promise.race([cardSent, this.stopping])
+      if (this.stopped) {
+        // Nothing has gone to MausBot yet. The hint does not wait for the card; the card catches up if it lands.
+        void cardSent.then(async ({ messageId }) => {
+          if (messageId) await patchCardMessage(client, messageId, card('cancelled', SHUTDOWN_NOTICE))
+        }).catch(() => {})
+        await this.replyText(client, ctx, SHUTDOWN_NOTICE).catch((err) => {
+          logs.error('bridge', `Could not send the shutdown notice: ${String(err)}`)
+        })
+        return
+      }
+      const sent = await cardSent
       const cardId = sent.messageId
       // The reply opened (or joined) the Feishu thread: that thread id is the topic's key from now on.
       if (!topic.thread && sent.threadId) topic.thread = sent.threadId
@@ -338,7 +357,7 @@ export class BridgeService {
       let status: 'done' | 'error' | 'cancelled'
       let body: string
       try {
-        body = await agent.respond({
+        const answer = agent.respond({
           text: ctx.text,
           senderOpenId: ctx.senderOpenId,
           chatId: ctx.chatId,
@@ -346,6 +365,10 @@ export class BridgeService {
           sendKey: ctx.sendKey,
           signal: controller.signal
         })
+        // On a stop the hint goes out at once, without waiting for the responder (it may be writing the state file).
+        const stopped = this.stopping.then(() => SHUTDOWN_UNANSWERED_BODY)
+        answer.catch(() => {})
+        body = await Promise.race([answer, stopped])
         status = controller.signal.aborted ? 'cancelled' : 'done'
         if (status === 'cancelled') body = this.stopped ? SHUTDOWN_UNANSWERED_BODY : STOPPED_BODY
       } catch (err) {
@@ -362,7 +385,9 @@ export class BridgeService {
         }
       }
 
-      if (cardId) {
+      if (status === 'cancelled' && this.stopped) {
+        await this.shutdownHint(client, ctx, cardId, card(status, body), body)
+      } else if (cardId) {
         await patchCardMessage(client, cardId, card(status, body))
       } else {
         await sendMarkdownBubbleReply(client, {
@@ -375,6 +400,37 @@ export class BridgeService {
     } finally {
       this.running.delete(ctx.taskKey)
     }
+  }
+
+  /** Puts the resend hint on the card; without a card, or when updating it fails or hangs, replies to the message in text. */
+  private async shutdownHint(
+    client: Lark.Client,
+    ctx: TaskContext,
+    cardId: string | undefined,
+    cardJson: string,
+    body: string
+  ): Promise<void> {
+    const { logs } = this.opts
+    if (cardId) {
+      let timer: NodeJS.Timeout | undefined
+      const gaveUp = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), SHUTDOWN_CARD_UPDATE_MS)
+        timer.unref()
+      })
+      const patched = patchCardMessage(client, cardId, cardJson).then(
+        () => true,
+        (err) => {
+          logs.error('bridge', `Could not put the shutdown notice on card ${cardId}: ${logs.sanitize(String(err))}`)
+          return false
+        }
+      )
+      const ok = await Promise.race([patched, gaveUp])
+      clearTimeout(timer)
+      if (ok) return
+    }
+    await this.replyText(client, ctx, body).catch((err) => {
+      logs.error('bridge', `Could not send the shutdown notice: ${String(err)}`)
+    })
   }
 
   private async replyText(client: Lark.Client, ctx: TaskContext, text: string): Promise<void> {

@@ -6,7 +6,7 @@ import { ConfigError, defaultConfigPath, loadConfig, readCredentials, type Bridg
 import { FeishuConnection, type FeishuConnectionOptions } from './feishu/connection'
 import { createSafeLarkLogger } from './feishu/safeLogger'
 import { testFeishuConnection } from './feishu/testConnection'
-import { ThreadMap, ThreadMapError } from './session/threadMap'
+import { ThreadMap, ThreadMapError, type ThreadMapOptions } from './session/threadMap'
 import { LogStore } from './store/logStore'
 
 export class StartupError extends Error {}
@@ -23,6 +23,8 @@ export interface StartDeps {
   createConnection?: (opts: FeishuConnectionOptions) => Pick<FeishuConnection, 'start' | 'stop'>
   /** Aborting it while starting closes the connection and rejects with a StartupError. */
   signal?: AbortSignal
+  /** Test hooks for the thread map. */
+  threadMapOptions?: ThreadMapOptions
 }
 
 export interface RunningBridge {
@@ -46,7 +48,7 @@ async function readSettings(env: NodeJS.ProcessEnv, deps: StartDeps) {
 }
 
 async function openMausBot(config: BridgeConfig, deps: StartDeps, logs: LogStore) {
-  const threads = new ThreadMap(config.stateFile)
+  const threads = new ThreadMap(config.stateFile, deps.threadMapOptions)
   try {
     await threads.load()
   } catch (err) {
@@ -165,9 +167,28 @@ async function connect(
     fatal,
     stop: async () => {
       connection.stop()
-      await service.shutdown()
-      await threads?.close()
+      const deadline = Date.now() + STOP_TIMEOUT_MS
+      await service.shutdown(STOP_TIMEOUT_MS)
+      if (threads && !(await settlesWithin(threads.close(), deadline - Date.now()))) {
+        logs.warn('bridge', 'The state file was still being written when the stop time limit ran out; stopping anyway.')
+      }
     }
+  }
+}
+
+/** Covers the resend hints and the last state file write together. */
+const STOP_TIMEOUT_MS = 10_000
+
+async function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.max(0, ms))
+    timer.unref()
+  })
+  try {
+    return await Promise.race([work.then(() => true), timeout])
+  } finally {
+    clearTimeout(timer)
   }
 }
 

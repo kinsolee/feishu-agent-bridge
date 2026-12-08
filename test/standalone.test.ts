@@ -5,7 +5,8 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import type { BridgeConfig } from '../src/worker/config.ts'
 import { FeishuConnection } from '../src/worker/feishu/connection.ts'
-import { startBridge, type RunningBridge } from '../src/worker/service.ts'
+import { runService, startBridge, type ProcessIo, type RunningBridge, type StartDeps } from '../src/worker/service.ts'
+import type { ThreadMapOptions } from '../src/worker/session/threadMap.ts'
 import { LogStore } from '../src/worker/store/logStore.ts'
 import { APP_ID, BOT_OPEN_ID, FAKE_SECRET, createFakeHttp, createFakeWsFactory, textMessage } from './helpers/fakeFeishu.ts'
 import { BOT_ID, createFakeMausbot, sentDoc, waitDoc, type FakeMausbot, type FakeScript } from './helpers/fakeMausbot.ts'
@@ -29,12 +30,25 @@ async function until(check: () => boolean | Promise<boolean>, label: string): Pr
   throw new Error(`Timed out waiting for: ${label}`)
 }
 
-/** The real service over a fake Feishu socket, fake REST and a fake openmausbot executable. */
-async function harness(
+interface FixtureOptions {
+  holdCardUpdates?: boolean
+  holdQueuedNotice?: boolean
+  /** The first "处理中" card never comes back, or Feishu answers it with HTTP 502. */
+  replyCard?: 'hold' | 'fail'
+  /** Updating a card fails with HTTP 502. */
+  failCardUpdates?: boolean
+  threadMapOptions?: ThreadMapOptions
+}
+
+const isCard = (call: { data?: unknown }) => (call.data as { msg_type?: string } | undefined)?.msg_type === 'interactive'
+const isText = (call: { data?: unknown }) => (call.data as { msg_type?: string } | undefined)?.msg_type === 'text'
+
+/** Fake Feishu socket, fake REST and a fake openmausbot executable, plus the deps to start the real service on them. */
+async function fixture(
   script: FakeScript,
   overrides: Partial<BridgeConfig> = {},
   stateDir?: string,
-  options: { holdCardUpdates?: boolean; holdQueuedNotice?: boolean } = {}
+  options: FixtureOptions = {}
 ) {
   const dir = stateDir ?? (await mkdtemp(path.join(os.tmpdir(), 'fb-standalone-')))
   let releaseCardUpdates = () => {}
@@ -56,9 +70,12 @@ async function harness(
       const thread = inThread ? (threadOf.get(target) ?? `omt_${target}`) : undefined
       const answer = { code: 0, data: { message_id: `om_reply_${++replyNo}`, ...(thread ? { thread_id: thread } : {}) } }
       if (options.holdQueuedNotice && JSON.stringify(call.data).includes('已排队')) return queuedNoticeHeld.then(() => answer)
+      if (isCard(call) && options.replyCard === 'hold') return new Promise(() => {})
+      if (isCard(call) && options.replyCard === 'fail') throw new Error('Request failed with status code 502')
       return answer
     }
     if (call.method === 'patch') {
+      if (options.failCardUpdates) throw new Error('Request failed with status code 502')
       return options.holdCardUpdates ? cardUpdatesHeld.then(() => ({ code: 0, data: {} })) : { code: 0, data: {} }
     }
     throw new Error(`unexpected ${call.method} ${call.url}`)
@@ -72,17 +89,18 @@ async function harness(
     domain: 'feishu',
     ...overrides
   }
-  const running = await startBridge(env, {
+  const deps: StartDeps = {
     logs,
     config,
     probe: async () => ({ ok: true, botOpenId: BOT_OPEN_ID }),
-    createConnection: (opts) => new FeishuConnection({ ...opts, httpInstance: http, createWsClient: ws.factory })
-  })
+    createConnection: (opts) => new FeishuConnection({ ...opts, httpInstance: http, createWsClient: ws.factory }),
+    ...(options.threadMapOptions ? { threadMapOptions: options.threadMapOptions } : {})
+  }
   const patches = () => calls.filter((c) => c.method === 'patch').map((c) => JSON.stringify(c.data))
   return {
     dir,
     fake,
-    running,
+    deps,
     lines,
     calls,
     patches,
@@ -92,10 +110,25 @@ async function harness(
       if (msg.threadId) threadOf.set(msg.messageId, msg.threadId)
       return ws.sockets[0]!.deliver(textMessage(msg))
     },
-    replies: () => calls.filter((c) => c.url.includes('/reply')),
+    replies: () => calls.filter((c) => c.url.includes('/reply'))
+  }
+}
+
+/** The real service started on a fixture. */
+async function harness(
+  script: FakeScript,
+  overrides: Partial<BridgeConfig> = {},
+  stateDir?: string,
+  options: FixtureOptions = {}
+) {
+  const f = await fixture(script, overrides, stateDir, options)
+  const running = await startBridge(env, f.deps)
+  return {
+    ...f,
+    running,
     stop: async () => {
       await running.stop()
-      assert.ok(!lines.join('\n').includes(FAKE_SECRET), 'logs never contain the App Secret')
+      assert.ok(!f.lines.join('\n').includes(FAKE_SECRET), 'logs never contain the App Secret')
     }
   }
 }
@@ -421,6 +454,64 @@ describe('standalone service: Feishu → MausBot', () => {
     const sends = (await h.fake.calls()).filter((c) => c.args[0] === 'send')
     assert.deepEqual(sends.map((c) => c.stdin), ['第一句'], 'the queued follow-up never reached MausBot')
     await h.stop()
+  })
+
+  const cardFailures = [
+    ['the first "处理中" card has not come back', { replyCard: 'hold' }],
+    ['the first "处理中" card failed with HTTP 502', { replyCard: 'fail' }],
+    ['updating the card to the stop notice fails with HTTP 502', { failCardUpdates: true }]
+  ] as const
+  for (const [label, options] of cardFailures) {
+    it(`on a stop, the resend hint falls back to a text reply when ${label}`, async () => {
+      const h = await harness({ send: [{ exit: 0, stdout: sentDoc('th-1', T0), delayMs: 5000 }] }, { bot: BOT_ID }, undefined, options)
+      await h.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+      await until(() => h.replies().some((c) => c.url.includes('/om_1/reply') && isCard(c)), 'first card requested')
+      const cardBack = !('replyCard' in options && options.replyCard === 'hold')
+      if (cardBack) await until(async () => (await sendTasks(h.fake)).length === 1, 'message handed to MausBot')
+
+      const started = Date.now()
+      await h.running.service.shutdown(3000)
+      assert.ok(Date.now() - started < 3000, 'answered before the time limit')
+      const hint = h.replies().find((c) => c.url.includes('/om_1/reply') && isText(c))
+      assert.ok(hint, 'a text reply to the original message carries the hint')
+      assert.equal((hint!.data as { reply_in_thread?: boolean }).reply_in_thread, true, 'in the original topic')
+      assert.match(JSON.stringify(hint!.data), /请稍后重发/)
+      assert.match(JSON.stringify(hint!.data), cardBack ? /没等到 MausBot 的回复/ : /这条没有送到 MausBot/)
+      if (!cardBack) assert.deepEqual(await sendTasks(h.fake), [], 'nothing reached MausBot')
+      await h.stop()
+    })
+  }
+
+  it('a stop exits within 10 seconds while the state file write hangs, and the resend hint goes out first', async () => {
+    let writes = 0
+    const f = await fixture({ send: [{ exit: 0, stdout: sentDoc('th-1', T0) }] }, { bot: BOT_ID }, undefined, {
+      // The first write (the topic's recovery record) never finishes.
+      threadMapOptions: { beforeWrite: () => (++writes === 1 ? new Promise<void>(() => {}) : Promise.resolve()) }
+    })
+    let exited!: (code: number) => void
+    const exit = new Promise<number>((resolve) => (exited = resolve))
+    let exitedAt = 0
+    const signals: Partial<Record<'SIGINT' | 'SIGTERM', () => void>> = {}
+    const io: ProcessIo = {
+      exit: (code) => {
+        exitedAt = Date.now()
+        exited(code)
+      },
+      error: () => {},
+      onSignal: (signal, handler) => (signals[signal] = handler)
+    }
+    await runService(env, f.deps, io)
+    await f.deliver({ messageId: 'om_1', senderOpenId: KINSO, text: '第一句', mentionBot: true })
+    await until(() => writes === 1, 'state file write in progress')
+
+    const started = Date.now()
+    signals.SIGTERM!()
+    await until(() => f.patches().some((p) => p.includes('没等到 MausBot 的回复')), 'resend hint')
+    assert.ok(Date.now() - started < 2000, 'the hint does not wait for the write')
+    assert.equal(await exit, 0)
+    assert.ok(exitedAt - started <= 10_300, `exited ${exitedAt - started}ms after the stop signal`)
+    assert.match(f.lines.join('\n'), /still being written when the stop time limit ran out/)
+    assert.deepEqual(await sendTasks(f.fake), [], 'nothing reached MausBot')
   })
 
   it('when the first send fails without a conversation id it keeps the recovery record and opens nothing in that topic', async () => {
