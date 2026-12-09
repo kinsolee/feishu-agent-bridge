@@ -9,6 +9,20 @@ import { loadConfig } from '../src/worker/config.ts'
 const root = process.cwd()
 const script = path.join(root, 'examples', 'start-with-op.sh')
 
+const OP_ENV = 'FEISHU_APP_ID=op://<Vault>/<item>/<field>\nFEISHU_APP_SECRET=op://<Vault>/<item>/<field>\n'
+
+/** The README text from a heading up to the next heading of the same level. */
+function readmeSection(readme: string, heading: string) {
+  const start = readme.indexOf(`\n${heading}`)
+  assert.ok(start >= 0, heading)
+  const end = readme.indexOf('\n## ', start + heading.length + 1)
+  return readme.slice(start, end < 0 ? undefined : end)
+}
+
+function codeBlocks(text: string, lang: string) {
+  return [...text.matchAll(new RegExp('```' + lang + '\\n([\\s\\S]*?)```', 'g'))].map((m) => m[1] ?? '')
+}
+
 interface OpCall {
   args: string[]
   tokenMatches: boolean
@@ -59,12 +73,27 @@ describe('examples', () => {
     assert.equal(config.domain, 'feishu')
   })
 
-  it('the start script refuses to run without the 1Password Environment id and never calls op', async () => {
+  it('the start script refuses to run without a credential source, names both, and never calls op', async () => {
     assert.equal(spawnSync('sh', ['-n', script]).status, 0)
     const op = await fakeOp()
     const run = spawnSync('sh', [script], { env: op.env({}), encoding: 'utf8' })
     assert.equal(run.status, 1)
     assert.match(run.stderr, /FEISHU_BRIDGE_OP_ENVIRONMENT/)
+    assert.match(run.stderr, /FEISHU_BRIDGE_OP_ENV_FILE/)
+    assert.equal(await op.call(), null)
+  })
+
+  it('the start script refuses to pick between the Environment and the env file when both are set', async () => {
+    const repo = await scratchRepo()
+    const op = await fakeOp()
+    const envFile = path.join(op.dir, 'op.env')
+    await writeFile(envFile, OP_ENV, 'utf8')
+    const run = spawnSync('sh', [path.join(repo, 'examples', 'start-with-op.sh')], {
+      env: op.env({ FEISHU_BRIDGE_OP_ENVIRONMENT: 'env-123', FEISHU_BRIDGE_OP_ENV_FILE: envFile }),
+      encoding: 'utf8'
+    })
+    assert.equal(run.status, 1)
+    assert.match(run.stderr, /Both FEISHU_BRIDGE_OP_ENVIRONMENT and FEISHU_BRIDGE_OP_ENV_FILE are set/)
     assert.equal(await op.call(), null)
   })
 
@@ -86,36 +115,132 @@ describe('examples', () => {
     })
   })
 
-  it('the start script drops Feishu credentials inherited from the caller, so only the Environment supplies them', async () => {
+  it('the start script hands an op:// env file to op run --env-file with the service account token file', async () => {
     const repo = await scratchRepo()
     const op = await fakeOp()
+    const tokenFile = path.join(op.dir, 'op-token')
+    await writeFile(tokenFile, 'token-from-file', { mode: 0o600 })
+    const envFile = path.join(op.dir, 'with space', 'op.env')
+    await mkdir(path.dirname(envFile))
+    await writeFile(envFile, OP_ENV, { mode: 0o600 })
     const run = spawnSync('sh', [path.join(repo, 'examples', 'start-with-op.sh')], {
-      env: op.env({
-        FEISHU_BRIDGE_OP_ENVIRONMENT: 'env-123',
-        FEISHU_APP_ID: 'cli_stale_app',
-        FEISHU_APP_SECRET: 'stale-secret'
-      }),
+      env: op.env({ FEISHU_BRIDGE_OP_ENV_FILE: envFile, OP_SERVICE_ACCOUNT_TOKEN_FILE: tokenFile }),
       encoding: 'utf8'
     })
     assert.equal(run.status, 0, run.stderr)
-    assert.deepEqual((await op.call())?.inherited, [])
+    assert.doesNotMatch(run.stdout + run.stderr, /token-from-file/)
+    assert.deepEqual(await op.call(), {
+      args: ['run', '--env-file', envFile, '--', 'node', path.join(repo, 'dist', 'feishu-bridge.mjs')],
+      tokenMatches: true,
+      inherited: []
+    })
   })
 
-  it('the README start commands run as written', async () => {
-    const readme = await readFile(path.join(root, 'README.md'), 'utf8')
-    const section = readme.slice(readme.indexOf('## 启动'), readme.indexOf('\n## ', readme.indexOf('## 启动') + 1))
-    const commands = [...section.matchAll(/```sh\n([\s\S]*?)```/g)]
-      .flatMap((m) => (m[1] ?? '').split('\n'))
-      .filter((line) => line.trim() && !line.startsWith('npm '))
-    assert.ok(commands.some((line) => line.includes('examples/start-with-op.sh')), section)
+  it('the start script stops with a clear error when the env file is missing or unreadable', async () => {
     const repo = await scratchRepo()
     const op = await fakeOp()
-    const run = spawnSync('sh', ['-c', commands.join('\n')], { cwd: repo, env: op.env({}), encoding: 'utf8' })
-    assert.equal(run.status, 0, run.stderr)
-    const call = await op.call()
-    assert.equal(call?.args[0], 'run')
-    assert.equal(call?.args[1], '--environment')
-    assert.ok(call?.args[2], 'the Environment id reaches op run')
+    const missing = path.join(op.dir, 'missing.env')
+    const gone = spawnSync('sh', [path.join(repo, 'examples', 'start-with-op.sh')], {
+      env: op.env({ FEISHU_BRIDGE_OP_ENV_FILE: missing }),
+      encoding: 'utf8'
+    })
+    assert.equal(gone.status, 1)
+    assert.match(gone.stderr, /FEISHU_BRIDGE_OP_ENV_FILE points to .*missing\.env, which does not exist/)
+    assert.equal(await op.call(), null)
+
+    const dir = spawnSync('sh', [path.join(repo, 'examples', 'start-with-op.sh')], {
+      env: op.env({ FEISHU_BRIDGE_OP_ENV_FILE: op.dir }),
+      encoding: 'utf8'
+    })
+    assert.equal(dir.status, 1)
+    assert.match(dir.stderr, /not a regular file/)
+    assert.equal(await op.call(), null)
+
+    if (process.getuid?.() === 0) return
+    const locked = path.join(op.dir, 'locked.env')
+    await writeFile(locked, OP_ENV, { mode: 0o000 })
+    const unreadable = spawnSync('sh', [path.join(repo, 'examples', 'start-with-op.sh')], {
+      env: op.env({ FEISHU_BRIDGE_OP_ENV_FILE: locked }),
+      encoding: 'utf8'
+    })
+    assert.equal(unreadable.status, 1)
+    assert.match(unreadable.stderr, /locked\.env, which this user cannot read/)
+    assert.equal(await op.call(), null)
+  })
+
+  for (const usesEnvFile of [false, true]) {
+    it(`the start script drops Feishu credentials inherited from the caller (${usesEnvFile ? 'env file' : 'Environment'})`, async () => {
+      const repo = await scratchRepo()
+      const op = await fakeOp()
+      const envFile = path.join(op.dir, 'op.env')
+      await writeFile(envFile, OP_ENV, 'utf8')
+      const run = spawnSync('sh', [path.join(repo, 'examples', 'start-with-op.sh')], {
+        env: op.env({
+          ...(usesEnvFile ? { FEISHU_BRIDGE_OP_ENV_FILE: envFile } : { FEISHU_BRIDGE_OP_ENVIRONMENT: 'env-123' }),
+          FEISHU_APP_ID: 'cli_stale_app',
+          FEISHU_APP_SECRET: 'stale-secret'
+        }),
+        encoding: 'utf8'
+      })
+      assert.equal(run.status, 0, run.stderr)
+      assert.deepEqual((await op.call())?.inherited, [])
+    })
+  }
+
+  it('each README start usage runs as written', async () => {
+    const section = readmeSection(await readFile(path.join(root, 'README.md'), 'utf8'), '## 启动')
+    const usages = section.split(/\n### /).slice(1)
+    assert.equal(usages.length, 2, section)
+    const seen: string[] = []
+    for (const usage of usages) {
+      const commands = codeBlocks(usage, 'sh').flatMap((block) => block.split('\n')).filter((line) => line.trim())
+      assert.ok(commands.some((line) => line.includes('examples/start-with-op.sh')), usage)
+      const repo = await scratchRepo()
+      const op = await fakeOp()
+      for (const dotenv of codeBlocks(usage, 'dotenv')) {
+        await mkdir(path.join(op.dir, '.feishu-bridge'), { recursive: true })
+        await writeFile(path.join(op.dir, '.feishu-bridge', 'op.env'), dotenv, 'utf8')
+      }
+      const run = spawnSync('sh', ['-c', commands.join('\n')], { cwd: repo, env: op.env({}), encoding: 'utf8' })
+      assert.equal(run.status, 0, run.stderr)
+      const call = await op.call()
+      assert.equal(call?.args[0], 'run')
+      assert.ok(call?.args[2], 'the credential source reaches op run')
+      seen.push(call?.args[1] ?? '')
+    }
+    assert.deepEqual(seen.sort(), ['--env-file', '--environment'])
+  })
+
+  it('the README env file example holds only placeholder op:// references for the credentials the bridge reads', async () => {
+    const section = readmeSection(await readFile(path.join(root, 'README.md'), 'utf8'), '## 启动')
+    const [dotenv] = codeBlocks(section, 'dotenv')
+    const lines = (dotenv ?? '').split('\n').filter((line) => line.trim())
+    assert.deepEqual(lines.map((line) => line.split('=')[0]), ['FEISHU_APP_ID', 'FEISHU_APP_SECRET'])
+    for (const line of lines) assert.match(line, /=op:\/\/<Vault>\/<item>\/<field>$/)
+  })
+
+  it('the README launchd example for op:// references only runs the start script and holds no credentials', async () => {
+    const section = readmeSection(await readFile(path.join(root, 'README.md'), 'utf8'), '## 开机自启')
+    const [plist] = codeBlocks(section, 'xml')
+    assert.ok(plist, section)
+    assert.match(plist, /<string>__REPO_DIR__\/examples\/start-with-op\.sh<\/string>/)
+    assert.match(plist, /<key>FEISHU_BRIDGE_OP_ENV_FILE<\/key>\s*<string>__HOME__\/\.feishu-bridge\/op\.env<\/string>/)
+    assert.doesNotMatch(plist, /FEISHU_BRIDGE_OP_ENVIRONMENT/)
+    assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/)
+    assert.doesNotMatch(plist, /FEISHU_APP_(ID|SECRET)|OP_SERVICE_ACCOUNT_TOKEN<\/key>|op:\/\//)
+    if (process.platform === 'darwin') {
+      const lint = spawnSync('plutil', ['-lint', '-'], { input: plist, encoding: 'utf8' })
+      assert.equal(lint.status, 0, lint.stdout + lint.stderr)
+    }
+  })
+
+  it('the start script, README and launchd template name no real vault or item', async () => {
+    for (const file of ['README.md', 'examples/start-with-op.sh', 'examples/feishu-bridge.plist.example']) {
+      const text = await readFile(path.join(root, file), 'utf8')
+      for (const ref of text.match(/op:\/\/\S+/g) ?? []) {
+        assert.match(ref, /^op:\/\/(<Vault>\/<item>\/<field>)?`?$/, `${file}: ${ref}`)
+      }
+    }
   })
 
   it('the launchd template only runs the start script and holds no credentials', async () => {
