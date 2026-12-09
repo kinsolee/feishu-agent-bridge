@@ -23,6 +23,8 @@
     <!-- launchd starts with a minimal PATH: include the folders holding node, op and openmausbot. -->
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <!-- Keep exactly one credential source. To use 1Password item references instead,
+         replace these two lines with FEISHU_BRIDGE_OP_ENV_FILE and __OP_ENV_FILE__. -->
     <key>FEISHU_BRIDGE_OP_ENVIRONMENT</key>
     <string>__OP_ENVIRONMENT_ID__</string>
     <key>OP_SERVICE_ACCOUNT_TOKEN_FILE</key>
