@@ -1,8 +1,8 @@
 #!/bin/sh
 # Starts the bridge with FEISHU_APP_ID / FEISHU_APP_SECRET injected by 1Password `op run`,
 # from exactly one of:
+#   FEISHU_BRIDGE_OP_ENV_FILE     an env file whose values are op:// references to 1Password items (default)
 #   FEISHU_BRIDGE_OP_ENVIRONMENT  the ID of the 1Password Environment "feishu-bridge"
-#   FEISHU_BRIDGE_OP_ENV_FILE     an env file whose values are op:// references to 1Password items
 # The secrets exist only in the bridge process's environment; nothing is written to disk or printed.
 set -eu
 
@@ -11,9 +11,9 @@ repo_dir=$(cd "$(dirname "$0")/.." && pwd)
 usage() {
   cat >&2 <<'EOF'
 Set exactly one of:
-  FEISHU_BRIDGE_OP_ENVIRONMENT  ID of the 1Password Environment "feishu-bridge"
   FEISHU_BRIDGE_OP_ENV_FILE     path to an env file holding only op:// references, e.g.
                                 FEISHU_APP_ID=op://<Vault>/<item>/<field>
+  FEISHU_BRIDGE_OP_ENVIRONMENT  ID of the 1Password Environment "feishu-bridge"
 EOF
 }
 
