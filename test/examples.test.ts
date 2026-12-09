@@ -219,21 +219,6 @@ describe('examples', () => {
     for (const line of lines) assert.match(line, /=op:\/\/<Vault>\/<item>\/<field>$/)
   })
 
-  it('the README launchd example for op:// references only runs the start script and holds no credentials', async () => {
-    const section = readmeSection(await readFile(path.join(root, 'README.md'), 'utf8'), '## 开机自启')
-    const [plist] = codeBlocks(section, 'xml')
-    assert.ok(plist, section)
-    assert.match(plist, /<string>__REPO_DIR__\/examples\/start-with-op\.sh<\/string>/)
-    assert.match(plist, /<key>FEISHU_BRIDGE_OP_ENV_FILE<\/key>\s*<string>__HOME__\/\.feishu-bridge\/op\.env<\/string>/)
-    assert.doesNotMatch(plist, /FEISHU_BRIDGE_OP_ENVIRONMENT/)
-    assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/)
-    assert.doesNotMatch(plist, /FEISHU_APP_(ID|SECRET)|OP_SERVICE_ACCOUNT_TOKEN<\/key>|op:\/\//)
-    if (process.platform === 'darwin') {
-      const lint = spawnSync('plutil', ['-lint', '-'], { input: plist, encoding: 'utf8' })
-      assert.equal(lint.status, 0, lint.stdout + lint.stderr)
-    }
-  })
-
   it('the start script, README and launchd template name no real vault or item', async () => {
     for (const file of ['README.md', 'examples/start-with-op.sh', 'examples/feishu-bridge.plist.example']) {
       const text = await readFile(path.join(root, file), 'utf8')
@@ -243,10 +228,26 @@ describe('examples', () => {
     }
   })
 
-  it('the launchd template only runs the start script and holds no credentials', async () => {
+  it('the launchd template defaults to the op:// env file, only runs the start script and holds no credentials', async () => {
     const plist = await readFile(path.join(root, 'examples', 'feishu-bridge.plist.example'), 'utf8')
     assert.match(plist, /<string>__REPO_DIR__\/examples\/start-with-op\.sh<\/string>/)
+    assert.match(plist, /<key>FEISHU_BRIDGE_OP_ENV_FILE<\/key>\s*<string>__HOME__\/\.feishu-bridge\/op\.env<\/string>/)
+    assert.doesNotMatch(plist, /<key>FEISHU_BRIDGE_OP_ENVIRONMENT<\/key>/)
     assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/)
-    assert.doesNotMatch(plist, /FEISHU_APP_(ID|SECRET)|OP_SERVICE_ACCOUNT_TOKEN<\/key>/)
+    assert.doesNotMatch(plist, /FEISHU_APP_(ID|SECRET)|OP_SERVICE_ACCOUNT_TOKEN<\/key>|op:\/\/\S/)
+    if (process.platform === 'darwin') {
+      const lint = spawnSync('plutil', ['-lint', '-'], { input: plist, encoding: 'utf8' })
+      assert.equal(lint.status, 0, lint.stdout + lint.stderr)
+    }
+  })
+
+  it('the README leads with the op:// env file and the start script lists it first', async () => {
+    const section = readmeSection(await readFile(path.join(root, 'README.md'), 'utf8'), '## 启动')
+    const [first] = section.split(/\n### /).slice(1)
+    assert.match(first ?? '', /^用法一（默认）：1Password 条目的 op:\/\/ 引用/)
+    assert.match(first ?? '', /FEISHU_BRIDGE_OP_ENV_FILE/)
+    assert.doesNotMatch(first ?? '', /FEISHU_BRIDGE_OP_ENVIRONMENT/)
+    const run = spawnSync('sh', [script], { env: { PATH: process.env.PATH ?? '' }, encoding: 'utf8' })
+    assert.ok(run.stderr.indexOf('FEISHU_BRIDGE_OP_ENV_FILE') < run.stderr.indexOf('FEISHU_BRIDGE_OP_ENVIRONMENT'), run.stderr)
   })
 })
